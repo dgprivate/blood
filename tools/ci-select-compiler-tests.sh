@@ -440,15 +440,22 @@ is_git_workspace_manifest() {
   git cat-file blob "$head:$1" 2>/dev/null | is_workspace_manifest_stream
 }
 
+nl='
+'
+pkg_manifest_dirs=$(awk '/\/package\.blood$/ { sub(/\/package\.blood$/, ""); print }' "$tmp/tree")
+ws_manifest_dirs=$(awk '/\/workspace\.blood$/ { sub(/\/workspace\.blood$/, ""); print }' "$tmp/tree")
+
+: > "$tmp/cand_pick"
+: > "$tmp/cand_direct"
+: > "$tmp/std_pfx"
+: > "$tmp/prefixes"
+ui_root_native=0
+
 pick() {
-  if grep -qxF -e "$1" "$tmp/tree" && ! covered "$1"; then
-    printf '%s\n' "$1" >> "$tmp/picked"
-  fi
+  printf '%s\n' "$1" >> "$tmp/cand_pick"
 }
 pick_direct() {
-  if grep -qxF -e "$1" "$tmp/tree"; then
-    printf '%s\n' "$1" >> "$tmp/picked"
-  fi
+  printf '%s\n' "$1" >> "$tmp/cand_direct"
 }
 pick_stem() {
   for _s in _tests _test _spec; do
@@ -459,11 +466,40 @@ pick_dir_stem() {
   pick_stem "$1/$2"
   pick_stem "$1/tests/$2"
 }
-: > "$tmp/prefixes"
+pick_std_tests_prefix() {
+  printf '%s\n' "$1" >> "$tmp/std_pfx"
+}
 
 while IFS= read -r f; do
   case $f in
     *.blood|*.blood\") ;;
+    pkg/ui/*.c|pkg/ui/*.m|pkg/ui/*.h|pkg/ui/*.inc|pkg/ui/*.vert|pkg/ui/*.frag|pkg/ui/*.hlsl|pkg/ui/*.metallib|pkg/ui/web/*.js|\
+    \"pkg/ui/*.c\"|\"pkg/ui/*.m\"|\"pkg/ui/*.h\"|\"pkg/ui/*.inc\"|\"pkg/ui/*.vert\"|\"pkg/ui/*.frag\"|\"pkg/ui/*.hlsl\"|\"pkg/ui/*.metallib\"|\"pkg/ui/web/*.js\")
+      case $f in
+        *[!A-Za-z0-9._/-]*) die "refusing a path with unsupported characters: $f" ;;
+      esac
+      case $f in
+        pkg/ui/android/*)
+          printf 'pkg/ui/android/\n' >> "$tmp/prefixes"
+          pick "pkg/ui/android_vk_tests.blood"
+          ;;
+        pkg/ui/desktop/*)
+          printf 'pkg/ui/desktop/\n' >> "$tmp/prefixes"
+          ;;
+        pkg/ui/terminal/*)
+          printf 'pkg/ui/terminal/\n' >> "$tmp/prefixes"
+          ;;
+        pkg/ui/web/*)
+          printf 'pkg/ui/web/\n' >> "$tmp/prefixes"
+          ;;
+        *)
+          # Root pkg/ui/ headers/shaders and platform host C/ObjC sources (linux/, mac/, win/, ios/)
+          # back root pkg/ui/*_tests.blood and pkg/ui/window/wayland_tests.blood.
+          ui_root_native=1
+          ;;
+      esac
+      continue
+      ;;
     *) continue ;;
   esac
   case $f in
@@ -644,12 +680,14 @@ while IFS= read -r f; do
           case $parent in
             pkg|apps|.|"") break ;;
           esac
-          if grep -qxF -e "$cur/package.blood" "$tmp/tree"; then
-            break
-          fi
-          if grep -qxF -e "$cur/workspace.blood" "$tmp/tree" && is_git_workspace_manifest "$cur/workspace.blood"; then
-            break
-          fi
+          case "$nl$pkg_manifest_dirs$nl" in
+            *"$nl$cur$nl"*) break ;;
+          esac
+          case "$nl$ws_manifest_dirs$nl" in
+            *"$nl$cur$nl"*)
+              if is_git_workspace_manifest "$cur/workspace.blood"; then break; fi
+              ;;
+          esac
           cur_base=${cur##*/}
           parent_base=${parent##*/}
           folded="${cur_base}_${folded}"
@@ -676,6 +714,28 @@ while IFS= read -r f; do
           cur=$parent
         done
       fi
+      # Map non-test std/**/*.blood edits to matching compiler/std_tests/*_tests.blood suites.
+      case $f in
+        std/*)
+          _sd_leaf=${stem##*/}
+          pick_stem "compiler/std_tests/$_sd_leaf"
+          pick_std_tests_prefix "$_sd_leaf"
+          pick_stem "compiler/std_tests/cov_$_sd_leaf"
+          pick_std_tests_prefix "cov_$_sd_leaf"
+          case $stem in
+            std/*/*)
+              _sd_rest=${stem#std/}
+              _sd_sub=${_sd_rest%%/*}
+              if [ "$_sd_sub" != "$_sd_leaf" ]; then
+                pick_stem "compiler/std_tests/$_sd_sub"
+                pick_std_tests_prefix "$_sd_sub"
+                pick_stem "compiler/std_tests/cov_$_sd_sub"
+                pick_std_tests_prefix "cov_$_sd_sub"
+              fi
+              ;;
+          esac
+          ;;
+      esac
   fi
 done < "$tmp/changed"
 
@@ -744,6 +804,12 @@ while IFS= read -r cf; do
       ;;
     compiler/emit/link_proof.blood|compiler/drive_core/toolchain/lld.blood)
       pick "compiler/emit/link_proof_compiler_path_tests.blood"
+      ;;
+    compiler/derive/*)
+      pick_std_tests_prefix "derive"
+      pick "compiler/std_tests/derived_refined_tests.blood"
+      pick "compiler/std_tests/f32_derive_tests.blood"
+      pick "compiler/std_tests/json_derive_tests.blood"
       ;;
   esac
 done < "$tmp/changed"
@@ -834,6 +900,41 @@ if [ -s "$tmp/manifest" ]; then
   while IFS= read -r ht; do
     pick "$ht"
   done < "$tmp/host_picked"
+fi
+
+if [ "$ui_root_native" -eq 1 ]; then
+  pick "pkg/ui/window/wayland_tests.blood"
+  awk '/^pkg\/ui\/[^\/]+$/ && (/(_tests|_test|_spec)\.blood$/ || /\/tests\.blood$/) { print }' "$tmp/tree" >> "$tmp/cand_pick"
+fi
+if [ -s "$tmp/std_pfx" ]; then
+  awk '
+    NR == FNR {
+      if ($0 != "") pfx[$0] = 1
+      next
+    }
+    /^compiler\/std_tests\/.*(_tests|_test|_spec)\.blood$/ {
+      base = substr($0, 20)
+      for (k in pfx) {
+        kl = length(k)
+        if (substr(base, 1, kl) == k) {
+          sep = substr(base, kl + 1, 1)
+          if (sep == "_" || sep == "-") {
+            print $0
+            next
+          }
+        }
+      }
+    }
+  ' "$tmp/std_pfx" "$tmp/tree" >> "$tmp/cand_pick"
+fi
+if [ -s "$tmp/cand_pick" ]; then
+  awk 'NR == FNR { tree[$0] = 1; next } tree[$0] && !seen[$0]++ { print }' "$tmp/tree" "$tmp/cand_pick" > "$tmp/cand_pick.hit"
+  while IFS= read -r _cp; do
+    if ! covered "$_cp"; then printf '%s\n' "$_cp" >> "$tmp/picked"; fi
+  done < "$tmp/cand_pick.hit"
+fi
+if [ -s "$tmp/cand_direct" ]; then
+  awk 'NR == FNR { tree[$0] = 1; next } tree[$0] && !seen[$0]++ { print }' "$tmp/tree" "$tmp/cand_direct" >> "$tmp/picked"
 fi
 
 sort -u "$tmp/picked"
