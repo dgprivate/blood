@@ -185,7 +185,7 @@ priv fn read_testcase(tc_cur: std.json.Cursor, mut tc: TestCase) fails { SchemaE
     tc.validation_time = .None
     tc.expected_peer_name = .None
     tc.max_chain_depth = .None
-    tc.has_crls = false
+    tc.crls.clear()
     tc.has_expected_peer_names = false
     tc.signature_algorithms.clear()
     tc.key_usage.clear()
@@ -236,7 +236,7 @@ priv fn read_testcase(tc_cur: std.json.Cursor, mut tc: TestCase) fails { SchemaE
             }
         } else if f.key_eq("crls") {
             claim_field(mut seen, 1 << 10, "crls")?
-            tc.has_crls = validate_str_array_nonempty(f.value, "crls")?
+            expect_str_array(f.value, "crls", mut tc.crls)?
         } else if f.key_eq("signature_algorithms") {
             claim_field(mut seen, 1 << 11, "signature_algorithms")?
             expect_str_array(f.value, "signature_algorithms", mut tc.signature_algorithms)?

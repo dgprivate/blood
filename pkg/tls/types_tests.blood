@@ -140,6 +140,7 @@ test "the alerts have the codes of RFC 8446 §6" {
     assert Alert.RecordOverflow.code() == 22
     assert Alert.BadCertificate.code() == 42
     assert Alert.UnsupportedCertificate.code() == 43
+    assert Alert.CertificateRevoked.code() == 44
     assert Alert.CertificateExpired.code() == 45
     assert Alert.IllegalParameter.code() == 47
     assert Alert.UnknownCa.code() == 48
@@ -213,6 +214,10 @@ test "a refused certificate path is answered with a certificate alert" {
     assert CertError.NameConstraints.alert() == Alert.BadCertificate
     assert CertError.ConstraintBudget.alert() == Alert.BadCertificate
     assert CertError.SignatureBudget.alert() == Alert.BadCertificate
+    assert CertError.Revoked.alert() == Alert.CertificateRevoked
+    assert CertError.CrlMissing.alert() == Alert.BadCertificate
+    assert CertError.CrlExpired.alert() == Alert.BadCertificate
+    assert CertError.CrlInvalid.alert() == Alert.BadCertificate
 }
 
 test "a failure has an alert only when the peer is there to be told" {

@@ -72,7 +72,7 @@ printf 'Workspace { members: ["std", "pkg/verify", "pkg/tls", "tools/tls-limbo"]
 The parser rejects unknown or duplicate JSON keys in the root object, every testcase object, and
 `expected_peer_name`, requires `id`, `validation_kind`, `expected_result`, `peer_certificate`,
 `trusted_certs`, and `untrusted_intermediates`, requires non-empty `kind` and `value` on
-`expected_peer_name`, and rejects unrecognized `features` tags (anything outside the 7 evaluated
+`expected_peer_name`, and rejects unrecognized `features` tags (anything outside the 8 evaluated
 v1 tags and `feature` rules in `skips.tsv`). Full testcase schema and `expected_result` checks run
 even when `--filter` is supplied.
 
@@ -84,9 +84,8 @@ satisfy an `expected_result == "FAILURE"` testcase.
 Non-goals and real `pkg/tls` discrepancies are strictly separated:
 
 - **`skips.tsv`** (`kind`, `value`, `reason`, tab-separated) lists only explicit architectural
-  non-goals or vectors that directly conflict with the WebPKI profile in the same suite (48
-  testcases across 9 rules): client certificate auth (`validation_kind=CLIENT`), CRL/OCSP
-  revocation (`has-crl`), ML-DSA (`has-mldsa`), `PolicyConstraints` (`has-policy-constraints`),
+  non-goals or vectors that directly conflict with the WebPKI profile in the same suite (26
+  testcases across 8 rules): ML-DSA (`has-mldsa`), `PolicyConstraints` (`has-policy-constraints`),
   per-call `max-chain-depth` (`verify_server_chain` enforces a fixed `X509_MAX_DEPTH` of 8 total
   certs below the anchor including the leaf, whereas `x509-limbo` counts non-self-issued
   intermediates only), `pathological::intermediate-cycle-distinct-cas-max-depth` (sets
@@ -95,7 +94,7 @@ Non-goals and real `pkg/tls` discrepancies are strictly separated:
   (which conflicts with `webpki::ca-as-leaf`).
 - **`xfail.tsv`** (`direction`, `id`, `reason`, tab-separated) lists real `pkg/tls` discrepancies
   against `x509-limbo`, split explicitly by direction: `false_accept` (expected `FAILURE`,
-  `pkg/tls` accepted — 21 entries) and `false_reject` (expected `SUCCESS`, `pkg/tls` rejected —
+  `pkg/tls` accepted — 23 entries) and `false_reject` (expected `SUCCESS`, `pkg/tls` rejected —
   1 entry).
 
 A testcase listed in both files fails the run. Constraints that `verify_server_chain` cannot
@@ -108,8 +107,8 @@ non-`DNS`/`IP` peer names) fail closed rather than being ignored.
 
 At pin `5a5272720107`:
 
-- `total=9810`, `skipped_nongoal=48`, `run=9762`, `passed=9740`
-- `xfail_false_accept=21`, `xfail_false_reject=1`, `unexpected_fail=0`
+- `total=9810`, `skipped_nongoal=26`, `run=9784`, `passed=9760`
+- `xfail_false_accept=23`, `xfail_false_reject=1`, `unexpected_fail=0`
 
 Exit codes:
 

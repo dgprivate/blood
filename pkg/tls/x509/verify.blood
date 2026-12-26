@@ -426,6 +426,11 @@ priv const X509_SIGNATURE_BUDGET: u64 = 32
 /// backed out of like any other that breaks a rule (`UnknownIssuer` at the depth it would take),
 /// so a path through a certificate the OS has not distrusted can still verify.
 ///
+/// With `TrustStore.check_crls`, a certificate in its scope is checked against the revocation list
+/// of the issuer tried for it, after that issuer verified its signature (§6.3): `Revoked`,
+/// `CrlMissing`, `CrlExpired` or `CrlInvalid` at the certificate's depth backs the issuer out like
+/// any other broken rule.
+///
 /// When no path verifies, the failure is that of the deepest certificate reached, at its
 /// depth: `BadSignature` when an issuer with the right name did not verify it
 /// (`UnsupportedSignature` when that issuer's key is of no kind the certificate's algorithm
@@ -662,9 +667,10 @@ priv fn x509_sent(src: [u8], at: std.bytes.Span) -> X509Sent {
 }
 
 /// Records a failure met `reach` certificates above the leaf, to be reported at `depth`, unless
-/// the search has been deeper: of two failures at one reach the later stands.
+/// the search has been deeper: of two failures at one reach the later stands, but none hides
+/// `Revoked`, which another certificate of the same issuer does not make less true.
 priv fn x509_note(mut search: X509Search, reach: u8, fault: CertError, depth: u8) {
-    if reach >= search.reach {
+    if reach > search.reach || (reach == search.reach && !(search.worst.fault is .Revoked)) {
         search.reach = reach
         search.worst = CertRejected { fault, depth }
     }
@@ -700,9 +706,13 @@ priv fn x509_climb(roots: TrustStore, src: [u8], sent: Vec<X509Sent>, when: i64,
         let broken: Option<u8> = x509_constrained(anchor.cert, der, src, path, mut search)?
         if broken is .Some(below) {
             x509_note(mut search, depth + 1, CertError.NameConstraints, below)
-        } else {
-            return true
+            continue
         }
+        // A pinned certificate is trusted as itself: no issuer answers for it.
+        if pinned { return true }
+        let refused: Option<CertError> = crl_fault(roots, top.cert, top_der, anchor.cert, der, RSA_ANCHOR_MIN_E, when, depth, mut search)?
+        let .Some(fault) = refused else { return true }
+        x509_note(mut search, depth + 1, fault, depth)
     }
     let has_unreadable: bool = false
     for i in 0..sent.len() {
@@ -757,6 +767,11 @@ priv fn x509_try(roots: TrustStore, src: [u8], sent: Vec<X509Sent>, when: i64, p
     let broken: Option<u8> = x509_constrained(issuer.cert, der, src, path, mut search)?
     if broken is .Some(below) {
         x509_note(mut search, depth, CertError.NameConstraints, below)
+        return false
+    }
+    let top: X509Link = path[path.len() - 1]
+    if crl_fault(roots, top.cert, span_bytes(src, top.at), issuer.cert, der, RSA_MIN_E, when, depth - 1, mut search)? is .Some(fault) {
+        x509_note(mut search, depth, fault, depth - 1)
         return false
     }
     path.push(issuer)

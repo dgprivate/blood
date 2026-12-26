@@ -7,9 +7,9 @@
 /// and anchors, and answers a verified leaf or the one reason not. Tests: x509_tests.blood.
 namespace tls;
 
-/// keyUsage (RFC 5280 §4.2.1.3), the two bits a path reads.
+/// keyUsage (RFC 5280 §4.2.1.3), the bits a path reads.
 @derive(Copy)
-pub struct KeyUsage { pub digital_signature: bool, pub key_cert_sign: bool }
+pub struct KeyUsage { pub digital_signature: bool, pub key_cert_sign: bool, pub crl_sign: bool = false }
 
 /// extKeyUsage (§4.2.1.12). When present on a leaf or intermediate, it must name the requested
 /// purpose (`server_auth` or `client_auth`). On a trust anchor, `any_eku` (`anyExtendedKeyUsage`)
@@ -28,6 +28,8 @@ pub struct Cert {
     pub sig_alg: SigAlg
     /// signatureValue: the bytes of the BIT STRING, which has no unused bits.
     pub signature: std.bytes.Span
+    /// The contents of the serialNumber INTEGER, sign octet included: what a CRL names it by.
+    pub serial: std.bytes.Span
     /// The whole issuer Name. Names are compared byte for byte, as webpki does.
     pub issuer: std.bytes.Span
     pub subject: std.bytes.Span
@@ -394,6 +396,7 @@ priv fn x509_read(der: [u8], role: X509Role) -> X509Read fails { BadDer } {
         tbs: tbs_item.whole,
         sig_alg,
         signature: sig.bytes,
+        serial: serial_item.body,
         issuer,
         subject,
         not_before,
@@ -655,7 +658,7 @@ priv fn x509_read_key_usage(mut r: DerReader, der: [u8], role: X509Role, mut ext
     let key_agreement: bool = first & 0x08 != 0
     // encipherOnly is bit 7 (LSB of octet 0); decipherOnly is bit 8 (MSB of octet 1).
     if (first & 0x01 != 0 || (second & 0x80u8 != 0)) && !key_agreement { fail BadDer { at: at } }
-    exts.key_usage = Option.Some { value: KeyUsage { digital_signature: first & 0x80 != 0, key_cert_sign: first & 0x04 != 0 } }
+    exts.key_usage = Option.Some { value: KeyUsage { digital_signature: first & 0x80 != 0, key_cert_sign: first & 0x04 != 0, crl_sign: first & 0x02 != 0 } }
 }
 
 /// ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId (§4.2.1.12).

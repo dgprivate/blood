@@ -1,7 +1,6 @@
 # Explicit non-goals skipped by tools/tls-limbo (tab-separated: kind, value, reason).
 # Real pkg/tls discrepancies belong in xfail.tsv, never here.
 # Kinds: validation_kind, feature, field, id.
-feature	has-crl	pkg/tls does not check revocation via CRL or OCSP
 feature	has-mldsa	pkg/tls supports Ed25519, ECDSA P-256/P-384, and RSA only (no RFC 9881 ML-DSA)
 feature	has-policy-constraints	pkg/tls does not implement X.509 PolicyConstraints
 feature	max-chain-depth	verify_server_chain enforces a fixed depth limit of 8 without a per-call knob

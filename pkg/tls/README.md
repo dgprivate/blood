@@ -52,7 +52,14 @@ the non-mTLS constructors and fail closed when client authentication is configur
 timestamp. `http.accept_tls` and `BoundServer.run_tls` still use the non-timestamped constructors;
 client-auth wiring for those HTTP entry points is separate.
 
-TLS 1.3 only; NewSessionTicket is parsed and discarded. No resumption, 0-RTT, OCSP/CRL checking,
+`TrustStore.check_crls` checks paths against certificate revocation lists the caller loads with
+`CrlStore.from_pem` or `insert_der`; it works for client and server certificates alike. By default
+the leaf and every intermediate need a list that their issuer signed and that is in force; a
+missing one refuses unless `missing: .Allow`. Delta, partitioned (issuingDistributionPoint) and
+indirect lists are refused when loaded, and one bad list refuses the whole PEM text. Nothing is
+fetched: build a new store before `CrlStore.next_update`. A pinned leaf is not checked.
+
+TLS 1.3 only; NewSessionTicket is parsed and discarded. No resumption, 0-RTT, OCSP,
 `certificate_authorities`, or post-handshake client authentication.
 
 ## Using it

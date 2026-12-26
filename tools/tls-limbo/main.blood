@@ -15,8 +15,9 @@ priv const TLS_FIXED_MAX_DEPTH: u64 = 8
 
 /// `x509-limbo` v1 feature tags actively evaluated by this harness (non-goal features live in
 /// `skips.tsv` as `feature` rules; any tag outside both sets fails closed as a schema error).
-priv const SUPPORTED_FEATURES: [str; 7] = [
+priv const SUPPORTED_FEATURES: [str; 8] = [
     "denial-of-service",
+    "has-crl",
     "name-constraint-dn",
     "pedantic-public-suffix-wildcard",
     "pedantic-rfc5280",
@@ -153,7 +154,7 @@ pub struct TestCase {
     pub validation_time: Option<str> = .None,
     pub expected_peer_name: Option<PeerName> = .None,
     pub max_chain_depth: Option<u64> = .None,
-    pub has_crls: bool = false,
+    pub crls: Vec<str> = [],
     pub has_expected_peer_names: bool = false,
     pub signature_algorithms: Vec<str> = [],
     pub key_usage: Vec<str> = [],
@@ -332,7 +333,7 @@ priv fn match_skip_rule(mut skips: SkipTable, tc: TestCase) -> Option<u64> {
     if tc.validation_kind == "SERVER" && tc.expected_peer_name is .None {
         if map_u64_get(skips.by_field, "missing-peer-name") is .Some(idx) { skips.rules[idx].hits += 1; return .Some(idx) }
     }
-    if tc.has_crls {
+    if tc.crls.len() > 0 {
         if map_u64_get(skips.by_field, "has-crls") is .Some(idx) { skips.rules[idx].hits += 1; return .Some(idx) }
     }
     .None
@@ -363,9 +364,6 @@ priv fn evaluate_testcase(tc: TestCase, mut scratch: Scratch) -> VerifyOutcome {
     let client = tc.validation_kind == "CLIENT"
     if !client && tc.validation_kind != "SERVER" {
         return .Unsupported { detail: "unsupported validation_kind=${tc.validation_kind}" }
-    }
-    if tc.has_crls {
-        return .Unsupported { detail: "non-empty crls without skip rule" }
     }
     if tc.has_expected_peer_names {
         return .Unsupported { detail: "non-empty expected_peer_names is not supported by verify_server_chain" }
@@ -443,6 +441,19 @@ priv fn evaluate_testcase(tc: TestCase, mut scratch: Scratch) -> VerifyOutcome {
                 return .Unsupported { detail: "TrustStore.from_pem($reason)" }
             }
         }
+    }
+
+    if tc.crls.len() > 0 {
+        let pem: str = ""
+        for crl in tc.crls { pem.push(crl); pem.push("\n") }
+        let store = try { tls.CrlStore.from_pem(pem)? } catch {
+            err => match err {
+                tls.Error.Cert { fault, depth } => return .Rejected { detail: "CrlStore.from_pem($fault@$depth)" },
+                _ => return .Unsupported { detail: "CrlStore.from_pem failed with no certificate fault" },
+            }
+        }
+        if store.len() != tc.crls.len() { return .Unsupported { detail: "CrlPem: not one list per entry" } }
+        roots.check_crls(move store)
     }
 
     scratch.chain_der.clear()

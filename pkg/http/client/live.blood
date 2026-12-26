@@ -199,7 +199,11 @@ priv fn client_fetch_tls_kind(err: tls.Error) -> TlsErrorKind {
                 | tls.CertError.ExtendedKeyUsage
                 | tls.CertError.UnknownCriticalExtension
                 | tls.CertError.ConstraintBudget
-                | tls.CertError.SignatureBudget => TlsErrorKind.BadCert,
+                | tls.CertError.SignatureBudget
+                | tls.CertError.Revoked
+                | tls.CertError.CrlMissing
+                | tls.CertError.CrlExpired
+                | tls.CertError.CrlInvalid => TlsErrorKind.BadCert,
         },
         tls.Error.Alert { code, at: _ } => client_fetch_tls_alert_kind(code),
         tls.Error.Protocol { rule, at: _ } => client_fetch_tls_rule_kind(rule),

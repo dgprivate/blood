@@ -72,7 +72,7 @@ pub fn TrustStore.skipped(t: TrustStore) -> u64 { t.skipped }
 
 /// Precomputed SHA-256 chain digest over the ordered, length-prefixed DER anchors in `t`
 /// (maintained incrementally by `insert_der`), folded with the sorted deny set when it is not
-/// empty (`insert_denied_der`), so connection pools can ensure a cached TLS socket is only reused
+/// empty (`insert_denied_der`) and with the revocation lists when there are any (`check_crls`), so connection pools can ensure a cached TLS socket is only reused
 /// for requests using the same trust store in O(1) without rescanning anchors.
 @inline
 pub fn TrustStore.fingerprint(t: TrustStore) -> [u8; 32] { t.fp }
@@ -123,7 +123,31 @@ pub fn TrustStore.insert_denied_der(mut t: TrustStore, der: [u8]) {
         i = i - 1
     }
     t.denied[pos] = key
-    t.fp = trust_fold_denied(t.digest, t.denied)
+    t.refold()
+}
+
+/// Checks every path against `crls` from now on, replacing what an earlier call set: a certificate
+/// in `scope` verifies only when its issuer's list is there, is signed by that issuer, is in force
+/// and does not name it. `missing: .Allow` lets a certificate through when its issuer has no list
+/// at all. A certificate that is itself an anchor of this store has no issuer to ask and is not
+/// checked: remove it to distrust it.
+pub fn TrustStore.check_crls(mut t: TrustStore, move crls: CrlStore, scope: CrlScope = .Chain, missing: CrlMissing = .Refuse) {
+    t.crls = .Some(CrlCheck { store: crls, scope, missing })
+    t.refold()
+}
+
+/// Recomputes `fp` from everything that decides which paths verify.
+priv fn TrustStore.refold(mut t: TrustStore) {
+    let fp: [u8; 32] = trust_fold_denied(t.digest, t.denied)
+    if t.crls is .Some(check) {
+        let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+        h.update("crls")
+        h.update(fp)
+        h.update(check.store.digest)
+        h.update([if check.scope is .Chain { 1u8 } else { 0u8 }, if check.missing is .Allow { 1u8 } else { 0u8 }])
+        fp = h.finish()
+    }
+    t.fp = fp
 }
 
 /// Whether `t` holds at least one distrusted certificate (`insert_denied_der`). Callers can skip
@@ -144,7 +168,7 @@ priv fn TrustStore.push_parsed(mut t: TrustStore, move der: Vec<u8>, cert: Cert)
     let next_digest: [u8; 32] = trust_digest_step(t.digest, der.view_of())
     t.anchors.push(TrustAnchor { der, cert })
     t.digest = next_digest
-    t.fp = trust_fold_denied(next_digest, t.denied)
+    t.refold()
 }
 
 /// Adds the certificate `der` as an anchor, refusing what `Cert.parse_anchor` refuses:
@@ -289,7 +313,7 @@ priv fn trust_load_denied(mut store: TrustStore, denied: Vec<Vec<u8>>) requires 
     }
     keys.truncate(w)
     store.denied = move keys
-    store.fp = trust_fold_denied(store.digest, store.denied)
+    store.refold()
 }
 
 /// Builds a `TrustStore` from a list of DER-encoded root certificates, skipping any entry

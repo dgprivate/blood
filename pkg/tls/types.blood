@@ -252,6 +252,7 @@ pub enum Alert {
     RecordOverflow
     BadCertificate
     UnsupportedCertificate
+    CertificateRevoked
     CertificateExpired
     IllegalParameter
     UnknownCa
@@ -276,6 +277,7 @@ pub fn Alert.code(a: Alert) -> u8 {
         Alert.RecordOverflow => 22
         Alert.BadCertificate => 42
         Alert.UnsupportedCertificate => 43
+        Alert.CertificateRevoked => 44
         Alert.CertificateExpired => 45
         Alert.IllegalParameter => 47
         Alert.UnknownCa => 48
@@ -443,6 +445,14 @@ pub enum CertError {
     ConstraintBudget
     /// More than `X509_SIGNATURE_BUDGET` (32) signature checks while searching for a path.
     SignatureBudget
+    /// The issuer's revocation list names this certificate (RFC 5280 §6.3).
+    Revoked
+    /// `TrustStore.check_crls` asks for a list, and there is none from this certificate's issuer.
+    CrlMissing
+    /// The issuer's newest list is not in force: `now` is before thisUpdate or after nextUpdate.
+    CrlExpired
+    /// A list that cannot be read, or that the certificate's issuer did not sign or may not.
+    CrlInvalid
 }
 
 pub fn CertError.alert(e: CertError) -> Alert {
@@ -462,6 +472,11 @@ pub fn CertError.alert(e: CertError) -> Alert {
         CertError.KeyUsage => Alert.BadCertificate
         CertError.ExtendedKeyUsage => Alert.BadCertificate
         CertError.UnknownCriticalExtension => Alert.UnsupportedCertificate
+        CertError.Revoked => Alert.CertificateRevoked
+        // The verifier's own lists are at fault, which no alert says of a certificate.
+        CertError.CrlMissing => Alert.BadCertificate
+        CertError.CrlExpired => Alert.BadCertificate
+        CertError.CrlInvalid => Alert.BadCertificate
         CertError.NameMismatch => Alert.BadCertificate
         CertError.NameConstraints => Alert.BadCertificate
         CertError.ConstraintBudget => Alert.BadCertificate
@@ -1127,9 +1142,10 @@ pub struct TrustAnchor {
 /// because `Cert.parse_anchor` refused them, the precomputed SHA-256 chain digest over the
 /// accepted anchors in insertion order, the sorted tagged SHA-256 deny keys (`TBSCertificate` when
 /// strict DER `Certificate` outer-envelope TLV framing holds, exact bytes when that framing fails)
-/// that the OS distrusts (refused anywhere on a path), and the fingerprint folding both. A plain
-/// value: tests hand the verifier their own, so nothing that verifies needs a service.
-pub struct TrustStore { priv anchors: Vec<TrustAnchor>, priv skipped: u64 = 0, priv digest: [u8; 32], priv denied: Vec<[u8; 32]> = [], priv fp: [u8; 32] }
+/// that the OS distrusts (refused anywhere on a path), the revocation lists a path is checked
+/// against, and the fingerprint folding them all. A plain value: tests hand the verifier their
+/// own, so nothing that verifies needs a service.
+pub struct TrustStore { priv anchors: Vec<TrustAnchor>, priv skipped: u64 = 0, priv digest: [u8; 32], priv denied: Vec<[u8; 32]> = [], priv crls: Option<CrlCheck> = .None, priv fp: [u8; 32] }
 
 /// What a finished handshake proved.
 @derive(Eq, Show)

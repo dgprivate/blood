@@ -4,6 +4,7 @@ priv fn xsan_cert(san: std.bytes.Span) -> Cert {
     let empty = std.bytes.Span { off: 0, len: 0 }
     Cert {
         tbs: empty,
+        serial: empty,
         sig_alg: .Ed25519,
         signature: empty,
         issuer: empty,

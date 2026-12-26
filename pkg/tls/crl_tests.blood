@@ -1,0 +1,390 @@
+namespace tls
+
+/// The byte in a P-256 CA from `cert_ca_p256` that would add cRLSign to its keyUsage.
+priv const CRLT_KU_CRL: [u8; 16] = [0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x01, 0x06]
+priv const CRLT_ROOT_KEY: [u8; 32] = MTLS_CA_KEY
+priv const CRLT_MID_KEY: [u8; 32] = MTLS_SERVER_KEY
+priv const CRLT_LEAF_KEY: [u8; 32] = MTLS_CLIENT_KEY
+priv const CRLT_OTHER_KEY: [u8; 32] = MTLS_OTHER_CA_KEY
+priv const CRLT_ROOT: str = "CRL root"
+priv const CRLT_MID: str = "CRL intermediate"
+priv const CRLT_LEAF_SERIAL: [u8; 3] = [0x00, 0x90, 0x07]
+priv const CRLT_MID_SERIAL: [u8; 1] = [0x05]
+
+/// OID 2.5.29.n inside one extension, NULL being its value unless `value` says otherwise.
+priv fn crlt_ext(n: u8, critical: bool, value: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    let mark = xw_push_ext_header(mut out, [0x55, 0x1d, n], critical)
+    out.push_bytes(value)
+    xw_push_ext_close(mut out, mark)
+    out.into_vec()
+}
+
+/// A certificate for `subject` with keyUsage `usage`, a CA unless `usage` is the leaf's.
+priv fn crlt_cert(subject: str, key: [u8; 32], issuer: str, issuer_key: [u8; 32], serial: [u8], usage: [u8]) -> Vec<u8> {
+    let point: [u8; 65] = [0; 65]
+    p256_public_into(key, mut point)
+    let out = std.bytes.Bytes.with_capacity(512)
+    let cert = xw_open(mut out, DER_SEQUENCE)
+    let tbs = xw_open(mut out, DER_SEQUENCE)
+    out.push_bytes(XW_V3)
+    xw_push(mut out, DER_INTEGER, serial)
+    out.push_bytes(XW_SIG_ALG)
+    xw_push_name(mut out, issuer)
+    xw_push_validity(mut out, MTLS_VALIDITY)
+    xw_push_name(mut out, subject)
+    xw_push_spki(mut out, point)
+    let wrap = xw_open(mut out, X509_EXTENSIONS)
+    let list = xw_open(mut out, DER_SEQUENCE)
+    out.push_bytes(if std.bytes.eq(usage, XW_KU_EE) { XW_BC_EE[0..XW_BC_EE.len] } else { XW_BC_CA[0..XW_BC_CA.len] })
+    out.push_bytes(usage)
+    xw_close(mut out, list)
+    xw_close(mut out, wrap)
+    xw_finish_signed(mut out, cert, tbs, issuer_key)
+    out.into_vec()
+}
+
+/// What a test list says; the defaults are a valid, empty v2 list of the root's.
+priv struct CrlSpec {
+    priv issuer: str = CRLT_ROOT
+    priv key: [u8; 32] = CRLT_ROOT_KEY
+    priv version: Option<u8> = .Some(1)
+    priv from: i64 = 1799999000
+    priv until: Option<i64> = .Some(1800001000)
+    priv serials: Vec<Vec<u8>> = []
+    /// The extensions of the last entry, and of the list.
+    priv entry_exts: Vec<u8> = []
+    priv exts: Vec<u8> = []
+}
+
+priv fn crlt_list(spec: CrlSpec) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let whole = xw_open(mut out, DER_SEQUENCE)
+    let tbs = xw_open(mut out, DER_SEQUENCE)
+    if spec.version is .Some(v) { xw_push(mut out, DER_INTEGER, [v]) }
+    out.push_bytes(XW_SIG_ALG)
+    xw_push_name(mut out, spec.issuer)
+    xw_push_time(mut out, std.time.Timestamp { ns: spec.from * 1000000000 })
+    if spec.until is .Some(until) { xw_push_time(mut out, std.time.Timestamp { ns: until * 1000000000 }) }
+    if !spec.serials.is_empty() {
+        let list = xw_open(mut out, DER_SEQUENCE)
+        for i in 0..spec.serials.len() {
+            let entry = xw_open(mut out, DER_SEQUENCE)
+            xw_push(mut out, DER_INTEGER, spec.serials[i].view_of())
+            xw_push_time(mut out, MTLS_EPOCH)
+            if i + 1 == spec.serials.len() && !spec.entry_exts.is_empty() { xw_push(mut out, DER_SEQUENCE, spec.entry_exts.view_of()) }
+            xw_close(mut out, entry)
+        }
+        xw_close(mut out, list)
+    }
+    if !spec.exts.is_empty() {
+        let wrap = xw_open(mut out, X509_VERSION)
+        xw_push(mut out, DER_SEQUENCE, spec.exts.view_of())
+        xw_close(mut out, wrap)
+    }
+    xw_finish_signed(mut out, whole, tbs, spec.key)
+    out.into_vec()
+}
+
+priv fn crlt_store(lists: Vec<Vec<u8>>) -> CrlStore fails { CertRejected } {
+    let store = CrlStore.new()
+    for der in lists { store.insert_der(der.view_of())? }
+    store
+}
+
+/// The verdict on leaf, intermediate, root under `lists`: `None` when the path verifies.
+priv fn crlt_path(lists: Vec<Vec<u8>>, scope: CrlScope, missing: CrlMissing, root_usage: [u8] = CRLT_KU_CRL, mid_usage: [u8] = CRLT_KU_CRL) -> Option<CertRejected> fails { CertRejected } {
+    let root = crlt_cert(CRLT_ROOT, CRLT_ROOT_KEY, CRLT_ROOT, CRLT_ROOT_KEY, [1], root_usage)
+    let mid = crlt_cert(CRLT_MID, CRLT_MID_KEY, CRLT_ROOT, CRLT_ROOT_KEY, CRLT_MID_SERIAL, mid_usage)
+    let leaf = crlt_cert("device", CRLT_LEAF_KEY, CRLT_MID, CRLT_MID_KEY, CRLT_LEAF_SERIAL, XW_KU_EE)
+    let roots = TrustStore.new()
+    roots.insert_der(root.view_of())?
+    roots.check_crls(crlt_store(lists)?, scope, missing)
+    crlt_verify(roots, [leaf, mid, root])
+}
+
+priv fn crlt_verify(roots: TrustStore, chain: Vec<Vec<u8>>) -> Option<CertRejected> {
+    let src: Vec<u8> = []
+    let spans: Vec<std.bytes.Span> = []
+    for der in chain {
+        spans.push(std.bytes.Span { off: src.len().to_u32(), len: der.len().to_u32() })
+        crlt_append(mut src, der.view_of())
+    }
+    try { let _ = verify_client_chain(roots, src.view_of(), spans, MTLS_NOW)?; .None } catch { refused => .Some(refused) }
+}
+
+priv fn crlt_mid(move serials: Vec<Vec<u8>>) -> CrlSpec { CrlSpec { issuer: CRLT_MID, key: CRLT_MID_KEY, serials } }
+
+priv fn crlt_append(mut out: Vec<u8>, bytes: [u8]) { for b in bytes { out.push(b) } }
+
+priv fn crlt_leaf_serial() -> Vec<u8> { std.slice.to_vec(CRLT_LEAF_SERIAL) }
+priv fn crlt_mid_serial() -> Vec<u8> { std.slice.to_vec(CRLT_MID_SERIAL) }
+
+test "a path verifies when each issuer's list is in force and names nothing on it" {
+    let lists: Vec<Vec<u8>> = [crlt_list(CrlSpec {}), crlt_list(crlt_mid([]))]
+    assert crlt_path(lists, .Chain, .Refuse)? is .None
+    // Neighbours of the serials, and each serial on the other CA's list, are other certificates.
+    let near: Vec<Vec<u8>> = [
+        crlt_list(CrlSpec { serials: [crlt_leaf_serial(), [0x04], [0x06]] })
+        crlt_list(crlt_mid([crlt_mid_serial(), [0x00, 0x90, 0x06], [0x00, 0x90, 0x08], [0x90, 0x07], [0x07]]))
+    ]
+    assert crlt_path(near, .Chain, .Refuse)? is .None
+}
+
+test "a revoked leaf and a revoked intermediate are refused at their depth" {
+    let leaf: Vec<Vec<u8>> = [crlt_list(CrlSpec {}), crlt_list(crlt_mid([[0x01], crlt_leaf_serial(), [0x7f]]))]
+    assert crlt_path(leaf, .Chain, .Refuse)? == .Some(CertRejected { fault: .Revoked, depth: 0 })
+    assert crlt_path(leaf, .Leaf, .Allow)? == .Some(CertRejected { fault: .Revoked, depth: 0 })
+    let mid: Vec<Vec<u8>> = [crlt_list(CrlSpec { serials: [crlt_mid_serial()] }), crlt_list(crlt_mid([]))]
+    assert crlt_path(mid, .Chain, .Refuse)? == .Some(CertRejected { fault: .Revoked, depth: 1 })
+    assert crlt_path(mid, .Chain, .Allow)? == .Some(CertRejected { fault: .Revoked, depth: 1 })
+    // Leaf scope asks nothing of the intermediate.
+    assert crlt_path(mid, .Leaf, .Refuse)? is .None
+}
+
+test "every serial of a long list is found and its neighbours are not" {
+    let serials: Vec<Vec<u8>> = []
+    // Descending, so the list is out of order as written.
+    for i in 0u64..300 { let n = 2 * (300 - i); serials.push([1, (n >> 8).to_u8(), n.to_u8()]) }
+    let store = crlt_store([crlt_list(CrlSpec { serials })])?
+    for n in 1u64..602 {
+        assert crl_lists(store.lists[0], [1, (n >> 8).to_u8(), n.to_u8()]) == (n % 2 == 0 && n <= 600)
+    }
+    assert !crl_lists(store.lists[0], [])
+}
+
+test "a missing list refuses unless it is allowed to be missing" {
+    let root_only: Vec<Vec<u8>> = [crlt_list(CrlSpec {})]
+    assert crlt_path(root_only, .Chain, .Refuse)? == .Some(CertRejected { fault: .CrlMissing, depth: 0 })
+    assert crlt_path(root_only, .Chain, .Allow)? is .None
+    let mid_only: Vec<Vec<u8>> = [crlt_list(crlt_mid([]))]
+    assert crlt_path(mid_only, .Chain, .Refuse)? == .Some(CertRejected { fault: .CrlMissing, depth: 1 })
+    assert crlt_path(mid_only, .Leaf, .Refuse)? is .None
+    assert crlt_path([], .Leaf, .Refuse)? == .Some(CertRejected { fault: .CrlMissing, depth: 0 })
+    assert crlt_path([], .Chain, .Allow)? is .None
+}
+
+test "a list out of its period refuses, and both ends of the period are in it" {
+    let now: i64 = 1800000000
+    let cases: [(i64, i64, bool); 5] = [
+        (now, now, true), (now - 9, now, true), (now, now + 9, true), (now - 9, now - 1, false), (now + 1, now + 9, false),
+    ]
+    for c in cases {
+        let spec = crlt_mid([])
+        spec.from = c.0
+        spec.until = .Some(c.1)
+        let verdict = crlt_path([crlt_list(spec)], .Leaf, .Allow)?
+        assert if c.2 { verdict is .None } else { verdict == .Some(CertRejected { fault: .CrlExpired, depth: 0 }) }
+    }
+    // What an old list revoked stays revoked.
+    let old = crlt_mid([crlt_leaf_serial()])
+    old.until = .Some(now - 1)
+    assert crlt_path([crlt_list(old)], .Leaf, .Allow)? == .Some(CertRejected { fault: .Revoked, depth: 0 })
+}
+
+test "the newest list of an issuer decides, in either order" {
+    let old = crlt_mid([crlt_leaf_serial()])
+    old.from = 1799990000
+    let old_der = crlt_list(old)
+    let new_der = crlt_list(crlt_mid([]))
+    assert crlt_path([old_der.clone(), new_der.clone()], .Leaf, .Refuse)? is .None
+    assert crlt_path([new_der, old_der], .Leaf, .Refuse)? is .None
+    let clean = crlt_mid([])
+    clean.from = 1799990000
+    let clean_der = crlt_list(clean)
+    let hit_der = crlt_list(crlt_mid([crlt_leaf_serial()]))
+    let revoked: Option<CertRejected> = .Some(CertRejected { fault: .Revoked, depth: 0 })
+    assert crlt_path([clean_der.clone(), hit_der.clone()], .Leaf, .Refuse)? == revoked
+    assert crlt_path([hit_der, clean_der], .Leaf, .Refuse)? == revoked
+}
+
+test "a list the issuer did not sign refuses, and hides none that it did" {
+    let forged = crlt_mid([])
+    forged.key = CRLT_OTHER_KEY
+    forged.from = 1799999999
+    let forged_der = crlt_list(forged)
+    let invalid: Option<CertRejected> = .Some(CertRejected { fault: .CrlInvalid, depth: 0 })
+    assert crlt_path([forged_der.clone()], .Leaf, .Refuse)? == invalid
+    assert crlt_path([forged_der.clone()], .Leaf, .Allow)? == invalid
+    // Newer than the real one, and still nothing: two CAs may share a name.
+    let real = crlt_list(crlt_mid([crlt_leaf_serial()]))
+    assert crlt_path([forged_der.clone(), real.clone()], .Leaf, .Refuse)? == .Some(CertRejected { fault: .Revoked, depth: 0 })
+    assert crlt_path([real, forged_der], .Leaf, .Refuse)? == .Some(CertRejected { fault: .Revoked, depth: 0 })
+}
+
+test "an issuer whose keyUsage lacks cRLSign has no valid list" {
+    let lists: Vec<Vec<u8>> = [crlt_list(CrlSpec {}), crlt_list(crlt_mid([]))]
+    assert crlt_path(lists, .Chain, .Allow, XW_KU_CA)? == .Some(CertRejected { fault: .CrlInvalid, depth: 1 })
+    assert crlt_path(lists, .Chain, .Allow, CRLT_KU_CRL, XW_KU_CA)? == .Some(CertRejected { fault: .CrlInvalid, depth: 0 })
+}
+
+test "a pinned leaf has no issuer to ask" {
+    let leaf = crlt_cert("device", CRLT_LEAF_KEY, CRLT_MID, CRLT_MID_KEY, CRLT_LEAF_SERIAL, XW_KU_EE)
+    let roots = TrustStore.new()
+    roots.insert_der(leaf.view_of())?
+    roots.check_crls(crlt_store([crlt_list(crlt_mid([crlt_leaf_serial()]))])?)
+    assert crlt_verify(roots, [leaf]) is .None
+}
+
+test "checking lists spends the signature budget" {
+    let lists: Vec<Vec<u8>> = []
+    for i in 0..40 {
+        let forged = crlt_mid([])
+        forged.key = CRLT_OTHER_KEY
+        lists.push(crlt_list(forged))
+    }
+    assert crlt_path(lists, .Leaf, .Refuse)? == .Some(CertRejected { fault: .SignatureBudget, depth: 0 })
+}
+
+priv fn crlt_refused(spec: CrlSpec) -> bool {
+    let store = CrlStore.new()
+    let verdict: Option<CertError> = try { store.insert_der(crlt_list(spec).view_of())?; .None } catch { CertRejected { fault, .. } => .Some(fault) }
+    verdict == .Some(CertError.CrlInvalid) && store.len() == 0
+}
+
+test "a list that says less or more than this package reads is refused" {
+    let crl_number = crlt_ext(20, false, [2, 1, 9])
+    assert !crlt_refused(CrlSpec {})
+    assert !crlt_refused(CrlSpec { version: .None })
+    assert !crlt_refused(CrlSpec { exts: crl_number.clone() })
+    assert !crlt_refused(CrlSpec { serials: [[0x00], [0xff], [1]] })
+    // Versions, and what only v2 may hold.
+    for v in [0u8, 2, 0x80] { assert crlt_refused(CrlSpec { version: .Some(v) }) }
+    assert crlt_refused(CrlSpec { version: .None, exts: crl_number.clone() })
+    assert crlt_refused(CrlSpec { version: .None, serials: [[1]], entry_exts: crlt_ext(21, false, [0x0a, 1, 1]) })
+    // No nextUpdate, and one before thisUpdate.
+    assert crlt_refused(CrlSpec { until: .None })
+    assert crlt_refused(CrlSpec { until: .Some(1799998999) })
+    // Delta, partitioned and indirect lists, critical or not.
+    for critical in [true, false] {
+        assert crlt_refused(CrlSpec { exts: crlt_ext(27, critical, [2, 1, 1]) })
+        assert crlt_refused(CrlSpec { exts: crlt_ext(28, critical, [0x30, 0]) })
+        assert crlt_refused(CrlSpec { serials: [[1]], entry_exts: crlt_ext(29, critical, [0x30, 0]) })
+        assert crlt_refused(CrlSpec { exts: crlt_ext(99, critical, [5, 0]) }) == critical
+        assert crlt_refused(CrlSpec { serials: [[1]], entry_exts: crlt_ext(99, critical, [5, 0]) }) == critical
+    }
+    // CRLReason: every code but removeFromCRL, as one ENUMERATED octet.
+    assert !crlt_refused(CrlSpec { serials: [[1]], entry_exts: crlt_ext(21, false, [0x0a, 1, 6]) })
+    assert crlt_refused(CrlSpec { serials: [[1]], entry_exts: crlt_ext(21, false, [0x0a, 1, 8]) })
+    assert crlt_refused(CrlSpec { serials: [[1]], entry_exts: crlt_ext(21, false, [2, 1, 1]) })
+    assert crlt_refused(CrlSpec { serials: [[1]], entry_exts: crlt_ext(21, false, [0x0a, 1, 1, 5, 0]) })
+    // One extension twice, and a serial that is not minimal DER.
+    let twice = crl_number.clone()
+    crlt_append(mut twice, crl_number.view_of())
+    assert crlt_refused(CrlSpec { exts: twice })
+    assert crlt_refused(CrlSpec { serials: [[0x00, 0x01]] })
+    assert crlt_refused(CrlSpec { serials: [[]] })
+}
+
+test "every truncation of a list is refused and every changed byte is refused or unsigned" {
+    let good = crlt_list(crlt_mid([crlt_leaf_serial()]))
+    let root = crlt_cert(CRLT_MID, CRLT_MID_KEY, CRLT_MID, CRLT_MID_KEY, [1], CRLT_KU_CRL)
+    let leaf = crlt_cert("device", CRLT_LEAF_KEY, CRLT_MID, CRLT_MID_KEY, CRLT_LEAF_SERIAL, XW_KU_EE)
+    for n in 0..good.len() {
+        let store = CrlStore.new()
+        assert try { store.insert_der(good.view_of()[0..n])?; false } catch { CertRejected { fault, .. } => fault is .CrlInvalid }
+    }
+    for i in 0..good.len() {
+        let bad = good.clone()
+        bad[i] = bad[i] ^ 1
+        let store = CrlStore.new()
+        let read = try { store.insert_der(bad.view_of())?; true } catch { CertRejected { .. } => false }
+        if !read { continue }
+        let roots = TrustStore.new()
+        roots.insert_der(root.view_of())?
+        roots.check_crls(move store)
+        // CrlMissing is a change in the issuer's name. Nothing makes the revoked leaf pass.
+        let verdict = crlt_verify(roots, [leaf.clone()])
+        assert verdict is .Some(CertRejected { fault: .CrlInvalid, .. }) || verdict is .Some(CertRejected { fault: .CrlMissing, .. })
+    }
+    let trailing = good.clone()
+    trailing.push(0)
+    let store = CrlStore.new()
+    assert try { store.insert_der(trailing.view_of())?; false } catch { CertRejected { .. } => true }
+}
+
+/// How many lists a PEM text loads, 0 when it is refused as `CrlInvalid`.
+priv fn crlt_pem_len(pem: [u8]) -> u64 fails { Error } {
+    try { CrlStore.from_pem(pem)?.len() } catch { error => {
+        if !(error is .Cert { fault: .CrlInvalid, depth: 0 }) { fail error }
+        0
+    } }
+}
+
+test "a PEM text loads whole or not at all" {
+    let one = xw_pem("X509 CRL", crlt_list(CrlSpec {}).view_of())
+    let two = one.clone()
+    crlt_append(mut two, xw_pem("CERTIFICATE", b"not read").view_of())
+    crlt_append(mut two, xw_pem("X509 CRL", crlt_list(crlt_mid([])).view_of()).view_of())
+    assert crlt_pem_len(one.view_of())? == 1
+    assert crlt_pem_len(two.view_of())? == 2
+    crlt_append(mut two, xw_pem("X509 CRL", b"\x30\x00").view_of())
+    assert crlt_pem_len(two.view_of())? == 0
+    assert crlt_pem_len(one.view_of()[0..one.len() - 4])? == 0
+    assert crlt_pem_len(b"")? == 0
+    assert crlt_pem_len(xw_pem("CERTIFICATE", b"x").view_of())? == 0
+    assert crlt_pem_len(b"-----BEGIN X509 CRL-----\n-----END X509 CRL-----\n")? == 0
+}
+
+test "next_update is the earliest in the store" {
+    assert CrlStore.new().next_update() is .None
+    let soon = crlt_mid([])
+    soon.until = .Some(1800000500)
+    let store = crlt_store([crlt_list(CrlSpec {}), crlt_list(soon), crlt_list(CrlSpec {})])?
+    assert store.next_update() == .Some(1800000500)
+}
+
+test "the trust store fingerprint covers the lists and how they are used" {
+    let der = crlt_list(CrlSpec {})
+    let prints: Vec<[u8; 32]> = [TrustStore.new().fingerprint()]
+    for scope in [CrlScope.Leaf, CrlScope.Chain] {
+        for missing in [CrlMissing.Refuse, CrlMissing.Allow] {
+            for n in 0..3 {
+                let lists: Vec<Vec<u8>> = []
+                for _ in 0..n { lists.push(der.clone()) }
+                let t = TrustStore.new()
+                t.check_crls(crlt_store(lists)?, scope, missing)
+                prints.push(t.fingerprint())
+            }
+        }
+    }
+    for i in 0..prints.len() { for j in 0..i { assert !std.bytes.eq(prints[i][0..32], prints[j][0..32]) } }
+    // The order of the calls does not matter, and a later anchor or denial still counts.
+    let ca = crlt_cert(CRLT_ROOT, CRLT_ROOT_KEY, CRLT_ROOT, CRLT_ROOT_KEY, [1], CRLT_KU_CRL)
+    let a = TrustStore.new()
+    a.check_crls(crlt_store([der.clone()])?)
+    let before = a.fingerprint()
+    a.insert_der(ca.view_of())?
+    let b = TrustStore.new()
+    b.insert_der(ca.view_of())?
+    b.check_crls(crlt_store([der])?)
+    assert std.bytes.eq(a.fingerprint()[0..32], b.fingerprint()[0..32])
+    assert !std.bytes.eq(a.fingerprint()[0..32], before[0..32])
+}
+
+/// The mTLS test root as an anchor that may sign lists: an anchor's own signature is not checked.
+priv fn crlt_mtls_roots(pki: MtlsPki, move serials: Vec<Vec<u8>>) -> TrustStore fails { CertRejected } {
+    let ca = pki.ca.clone()
+    for i in 0..ca.len() - 16 {
+        if std.bytes.eq(ca.view_of()[i..i + 16], XW_KU_CA) { ca[i + 14] = 0x01; ca[i + 15] = 0x06 }
+    }
+    let roots = mtls_roots(ca.view_of())?
+    roots.check_crls(crlt_store([crlt_list(CrlSpec { issuer: "mTLS test root", key: MTLS_CA_KEY, serials })])?)
+    roots
+}
+
+test "a handshake refuses a revoked client with certificate_revoked and takes the others" {
+    let pki = mtls_pki()?
+    // The writer's serials have their top bit set, so DER puts a zero octet before them.
+    let other: Vec<u8> = [0]
+    crlt_append(mut other, mtls_serial(5))
+    let client: Vec<u8> = [0]
+    crlt_append(mut client, mtls_serial(4))
+    let _ = mtls_tcp_mtls(pki, .Required { roots: crlt_mtls_roots(pki, [other])? })?
+    // The client also sends its own copy of the CA, one that may not sign lists: that must not
+    // turn the answer into CrlInvalid.
+    let refused = mtls_reject(pki, .Required { roots: crlt_mtls_roots(pki, [client.clone()])? }, MtlsOptions {})?
+    assert refused == .Cert { fault: .Revoked, depth: 0 }
+    assert mtls_reject(pki, .Optional { roots: crlt_mtls_roots(pki, [client])? }, MtlsOptions {})? == .Cert { fault: .Revoked, depth: 0 }
+    assert CertError.Revoked.alert().code() == 44
+}

@@ -201,7 +201,11 @@ priv fn map_cert_error(fault: tls.CertError) -> http.TlsErrorKind {
             | tls.CertError.ExtendedKeyUsage
             | tls.CertError.UnknownCriticalExtension
             | tls.CertError.ConstraintBudget
-            | tls.CertError.SignatureBudget => http.TlsErrorKind.BadCert,
+            | tls.CertError.SignatureBudget
+            | tls.CertError.Revoked
+            | tls.CertError.CrlMissing
+            | tls.CertError.CrlExpired
+            | tls.CertError.CrlInvalid => http.TlsErrorKind.BadCert,
     }
 }
 
