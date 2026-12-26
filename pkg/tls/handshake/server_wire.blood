@@ -637,7 +637,7 @@ priv fn srv_push_certificate_verify_signed(cfg: SharedServerConfig, identity: u6
     let marks = hs_open_certificate_verify(scheme, mut out)
     let sig = marks.signature
     let ok: bool = try {
-        sign_scheme_raw_into(cfg.identities[identity].key.kind, cfg.identities[identity].key.secret.view_of(), scheme, signed, seed, mut out)?
+        sign_scheme_raw_into(cfg.identities[identity].key.kind, cfg.identities[identity].key.secret.view_of(), cfg.identities[identity].key.blind.view_of(), scheme, signed, seed, mut out)?
         out.len() - sig <= 0xffff && out.len() - marks.body <= 0xffffff
     } catch {
         BadSignature {} => false

@@ -1,0 +1,102 @@
+namespace tls;
+
+/// The blinding pair a key keeps, as plain limbs: `(uses, r^e R, r^-1 R)`.
+priv fn rbt_pair(key: ServerKey) -> (u64, Vec<u64>) {
+    let b: [std.sync.Atomic<u64>] = key.blind.view_of()
+    let cells: Vec<u64> = []
+    for i in RSA_BLIND_PAIR..b.len { cells.push(b[i].load(.SeqCst)) }
+    (b[RSA_BLIND_USES].load(.SeqCst), cells)
+}
+
+/// Cell `i` of a key's blinding cache.
+priv fn rbt_get(key: ServerKey, i: u64) -> u64 {
+    let b: [std.sync.Atomic<u64>] = key.blind.view_of()
+    b[i].load(.SeqCst)
+}
+priv fn rbt_set(key: ServerKey, i: u64, v: u64) {
+    let b: [std.sync.Atomic<u64>] = key.blind.view_of()
+    b[i].store(v, .SeqCst)
+}
+
+test "a kept blinding pair signs as a fresh one would, through renewal, and is squared after every use" {
+    let key: ServerKey = ServerKey.from_pem(RSRP_RSA2048_KEY) ?? ServerKey.ed25519([0; 32])
+    assert key.kind is .Rsa
+    assert key.blind.len() == rsa_blind_cells(256)
+    let (uses0, _) = rbt_pair(key)
+    assert uses0 == 0
+    let salt: [u8; 32] = [0x5a; 32]
+    let digest: [u8; 32] = [0; 32]
+    let ok: bool = true
+    let prev: Vec<u64> = []
+    for i in 0..2 * RSA_BLIND_RENEW + 3 {
+        digest[0] = (i & 255).to_u8()
+        digest[1] = 0x77
+        let got: Vec<u8> = rsa_pss_sign(key, .Sha256, digest, salt) ?? []
+        let want: Vec<u8> = rsa_pss_sign_secret(key.secret.view_of(), .Sha256, digest, salt, [0x33; 32]) ?? [1]
+        ok = ok && got.len() == 256 && got == want
+        let (uses, pair) = rbt_pair(key)
+        // A pair serves RSA_BLIND_RENEW signatures; the next draws a new one and keeps its square.
+        ok = ok && uses == (i % RSA_BLIND_RENEW) + 1
+        ok = ok && pair != prev
+        prev = pair
+    }
+    // Wiping forgets the pair.
+    key.zeroize()
+    let (uses_w, pair_w) = rbt_pair(key)
+    let zero: bool = true
+    for x in pair_w { zero = zero && x == 0 }
+    key.wipe()
+    assert ok && uses_w == 0 && zero
+}
+
+test "a signature that finds the pair locked draws its own and leaves the pair alone" {
+    let key: ServerKey = ServerKey.from_pem(RSRP_RSA2048_KEY) ?? ServerKey.ed25519([0; 32])
+    let salt: [u8; 32] = [0x11; 32]
+    let digest: [u8; 32] = [0x22; 32]
+    let first: Vec<u8> = rsa_pss_sign(key, .Sha256, digest, salt) ?? []
+    let (uses1, pair1) = rbt_pair(key)
+    rbt_set(key, RSA_BLIND_LOCK, 1)
+    let second: Vec<u8> = rsa_pss_sign(key, .Sha256, digest, salt) ?? []
+    let (uses2, pair2) = rbt_pair(key)
+    rbt_set(key, RSA_BLIND_LOCK, 0)
+    let third: Vec<u8> = rsa_pss_sign(key, .Sha256, digest, salt) ?? []
+    let (uses3, _) = rbt_pair(key)
+    key.wipe()
+    assert first.len() == 256 && first == second && second == third
+    assert uses1 == 1 && uses2 == 1 && pair1 == pair2 && uses3 == 2
+}
+
+test "a kept pair that went wrong fails one signature closed and is then forgotten" {
+    let key: ServerKey = ServerKey.from_pem(RSRP_RSA2048_KEY) ?? ServerKey.ed25519([0; 32])
+    let salt: [u8; 32] = [0x44; 32]
+    let digest: [u8; 32] = [0x55; 32]
+    let good: Vec<u8> = rsa_pss_sign(key, .Sha256, digest, salt) ?? []
+    // Flip one bit of `r^-1 R`: the blinding no longer cancels, and the check after signing sees it.
+    let kn: u64 = (key.blind.len() - RSA_BLIND_PAIR) / 2
+    let at: u64 = RSA_BLIND_PAIR + kn + 3
+    rbt_set(key, at, rbt_get(key, at) ^ 4)
+    let failed: bool = try { let _ = rsa_pss_sign(key, .Sha256, digest, salt)?; false } catch { BadSignature {} => true }
+    // The failure made the key forget the pair: the next signature draws a new one and is right.
+    let (uses_f, _) = rbt_pair(key)
+    let again: Vec<u8> = rsa_pss_sign(key, .Sha256, digest, salt) ?? []
+    let (uses_a, _) = rbt_pair(key)
+    key.wipe()
+    assert good.len() == 256 && failed && uses_f == 0 && again == good && uses_a == 1
+}
+
+test "a duplicated key gets a blinding cache of its own, and other kinds none" {
+    let key: ServerKey = ServerKey.from_pem(RSRP_RSA2048_KEY) ?? ServerKey.ed25519([0; 32])
+    let _ = rsa_pss_sign(key, .Sha256, [1u8; 32], [2u8; 32]) ?? []
+    let copy: ServerKey = key.duplicate()
+    let (uses_k, _) = rbt_pair(key)
+    let (uses_c, pair_c) = rbt_pair(copy)
+    let zero: bool = true
+    for x in pair_c { zero = zero && x == 0 }
+    let same_len: bool = copy.blind.len() == key.blind.len()
+    let ed: ServerKey = ServerKey.ed25519([7; 32])
+    let ed_len: u64 = ed.blind.len()
+    key.wipe()
+    copy.wipe()
+    ed.wipe()
+    assert uses_k == 1 && uses_c == 0 && zero && same_len && ed_len == 0
+}

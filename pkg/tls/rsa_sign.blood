@@ -11,6 +11,80 @@ priv const RSA_PRIVATE_MAX_E_BITS: u64 = 33
 priv const RSA_CT_LIMBS: u64 = 66
 priv const RSA_BLIND_MAX_TRIES: u64 = 2
 
+/// A key's blinding pair, kept between signatures the way OpenSSL keeps one (`BN_BLINDING`):
+/// cell 0 is a lock, cell 1 counts the signatures the current pair has served (0: none yet), and
+/// then come `r^e R mod n` and `r^-1 R mod n`, `kn` limbs each. Each signature takes the pair and
+/// leaves its square for the next, so no two signatures share one; after [[RSA_BLIND_RENEW]] the
+/// next signature draws a new `r`. A signature that finds the lock taken draws its own.
+priv const RSA_BLIND_LOCK: u64 = 0
+priv const RSA_BLIND_USES: u64 = 1
+priv const RSA_BLIND_PAIR: u64 = 2
+priv const RSA_BLIND_RENEW: u64 = 32
+
+/// Cells of the blinding cache for a modulus of `k` bytes.
+priv fn rsa_blind_cells(k: u64) -> u64 { RSA_BLIND_PAIR + 2 * ((k + 7) / 8) }
+
+/// A zeroed blinding cache for a modulus of `k` bytes.
+priv fn rsa_blind_new(k: u64) -> Vec<std.sync.Atomic<u64>> { std.Vec.zeroed_atomic_u64(rsa_blind_cells(k)) }
+
+/// Forgets the pair: zeroes every cell, the count with them, so the next signature draws anew.
+priv fn rsa_blind_wipe(blind: [std.sync.Atomic<u64>]) {
+    for i in 0..blind.len { blind[i].store(0, .SeqCst) }
+}
+
+/// Stores the squares of `a_m` and `b_m` as the pair for the next signature, with `uses` signatures
+/// served. The caller holds the lock.
+priv fn rsa_blind_store_next(blind: [std.sync.Atomic<u64>], a_m: [u64; 66], b_m: [u64; 66], na: [u64; 66], kn: u64, n0n: u64, uses: u64) {
+    let t: [u64; 66] = [0; 66]
+    defer rsa_ct_wipe(mut t)
+    rsa_ct_mul_mod(mut t, a_m, a_m, na, kn, n0n)
+    for i in 0..kn { blind[RSA_BLIND_PAIR + i].store(t[i], .Relaxed) }
+    rsa_ct_mul_mod(mut t, b_m, b_m, na, kn, n0n)
+    for i in 0..kn { blind[RSA_BLIND_PAIR + kn + i].store(t[i], .Relaxed) }
+    blind[RSA_BLIND_USES].store(uses, .Relaxed)
+}
+
+/// Takes the cached pair into `a_m`, `b_m` and leaves its square in its place. False, taking
+/// nothing, when there is no cache, another signature holds the lock, or the pair is due for renewal.
+priv fn rsa_blind_take(blind: [std.sync.Atomic<u64>], na: [u64; 66], kn: u64, n0n: u64, mut a_m: [u64; 66], mut b_m: [u64; 66]) -> bool
+    requires kn >= 1 && kn < RSA_CT_LIMBS {
+    if blind.len != RSA_BLIND_PAIR + 2 * kn { return false }
+    let (_, locked) = blind[RSA_BLIND_LOCK].compare_exchange(0, 1, .Acquire, .Relaxed)
+    if !locked { return false }
+    let uses: u64 = blind[RSA_BLIND_USES].load(.Relaxed)
+    let ok: bool = uses != 0 && uses < RSA_BLIND_RENEW
+    if ok {
+        for i in 0..kn {
+            a_m[i] = blind[RSA_BLIND_PAIR + i].load(.Relaxed)
+            b_m[i] = blind[RSA_BLIND_PAIR + kn + i].load(.Relaxed)
+        }
+        rsa_blind_store_next(blind, a_m, b_m, na, kn, n0n, uses + 1)
+    }
+    blind[RSA_BLIND_LOCK].store(0, .Release)
+    ok
+}
+
+/// Marks the pair spent, so the next signature draws a new one: after a signature failed its
+/// check, in case the pair is what went wrong. Left alone when another signature holds the lock.
+priv fn rsa_blind_forget(blind: [std.sync.Atomic<u64>]) {
+    if blind.len <= RSA_BLIND_PAIR { return }
+    let (_, locked) = blind[RSA_BLIND_LOCK].compare_exchange(0, 1, .Acquire, .Relaxed)
+    if !locked { return }
+    blind[RSA_BLIND_USES].store(0, .Relaxed)
+    blind[RSA_BLIND_LOCK].store(0, .Release)
+}
+
+/// After a signature with a pair of its own: its square becomes the cached pair, unless another
+/// signature holds the lock.
+priv fn rsa_blind_give(blind: [std.sync.Atomic<u64>], a_m: [u64; 66], b_m: [u64; 66], na: [u64; 66], kn: u64, n0n: u64)
+    requires kn >= 1 && kn < RSA_CT_LIMBS {
+    if blind.len != RSA_BLIND_PAIR + 2 * kn { return }
+    let (_, locked) = blind[RSA_BLIND_LOCK].compare_exchange(0, 1, .Acquire, .Relaxed)
+    if !locked { return }
+    rsa_blind_store_next(blind, a_m, b_m, na, kn, n0n, 1)
+    blind[RSA_BLIND_LOCK].store(0, .Release)
+}
+
 @inline
 priv fn rsa_ct_wipe(mut a: [u64; 66]) { std.mem.volatile_zero_slice(mut a) }
 
@@ -685,32 +759,6 @@ priv fn rsa_ct_garner(
     for i in kn_limbs..RSA_CT_LIMBS { out[i] = 0 }
 }
 
-/// Computes `out = base^(exp + b * (prime - 1)) mod prime` using an independent 64-bit blinding
-/// word `b` drawn from `prk` under `b_info`. Both `exp` and `prime` fit in `k_crt` limbs, so
-/// `exp + b * (prime - 1)` fits in `k_crt + 1` limbs without carrying out.
-priv fn rsa_ct_blind_exp_mod_p(
-    mut out: [u64; 66], base: [u64; 66], exp: [u64; 66], prime: [u64; 66], k_crt: u64,
-    rr: [u64; 66], n0inv: u64, prk: [u8], b_info: [u8],
-) requires k_crt >= 1 && k_crt + 1 <= RSA_CT_LIMBS {
-    let b_raw: [u8; 8] = [0; 8]
-    let pm: [u64; 66] = [0; 66]
-    let prod: [u64; 66] = [0; 66]
-    let exp_blind: [u64; 66] = [0; 66]
-    defer zeroize_bytes(mut b_raw)
-    defer rsa_ct_wipe(mut pm)
-    defer rsa_ct_wipe(mut prod)
-    defer rsa_ct_wipe(mut exp_blind)
-    hkdf_expand(HashAlg.Sha256, prk, b_info, mut b_raw)
-    let b: u64 = be64(b_raw, 0)
-    for i in 0..k_crt { pm[i] = prime[i] }
-    let _ = rsa_ct_minus_one(mut pm, k_crt)
-    rsa_ct_mul_small(mut prod, pm, k_crt, b)
-    b = 0u64.black_box()
-    let _b: u64 = b.black_box()
-    let _ = mont_add_into(mut exp_blind, exp, prod, k_crt + 1)
-    rsa_ct_exp_mod_bits(mut out, base, exp_blind, 64 * (k_crt + 1), prime, k_crt, rr, n0inv)
-}
-
 /// Samples a blinding factor `r` in `[2, n - 1]` with `gcd(r, n) == 1` across `RSA_BLIND_MAX_TRIES`
 /// fixed constant-time attempts derived from `prk`, using 128 extra bits before reducing modulo `n`
 /// (with precomputed Montgomery constants `rr* = R^2 mod * < *` and `n0* = -*^-1 mod 2^64`)
@@ -762,6 +810,20 @@ priv fn rsa_ct_sample_blind_n(
     found
 }
 
+/// `r_e = r^e R mod n` for a plain `r < n`: the Montgomery form of the blinding factor `r^e`.
+priv fn rsa_ct_pow_e_mont(
+    r: [u64; 66], e_bytes: [u8], na: [u64; 66], kn_limbs: u64, rrn: [u64; 66], n0n: u64, mut r_e: [u64; 66],
+) requires e_bytes.len > 0 && e_bytes.len <= 8 && be_uint(e_bytes, 0, e_bytes.len) > 0 && kn_limbs >= 1 && kn_limbs < RSA_CT_LIMBS {
+    let r_m: [u64; 66] = [0; 66]
+    let w: [u64; 133] = [0; 133]
+    defer rsa_ct_wipe(mut r_m)
+    defer std.mem.volatile_zero_slice(mut w)
+    // `e` is public: only its set bits cost a multiplication. `r` is secret and steers nothing.
+    rsa_ct_mul_mod(mut r_m, r, rrn, na, kn_limbs, n0n)
+    for i in 0..RSA_CT_LIMBS { r_e[i] = 0 }
+    rsa_mont_pow(mut r_e[0..kn_limbs], r_m[0..kn_limbs], be_uint(e_bytes, 0, e_bytes.len), na[0..kn_limbs], n0n, mut w)
+}
+
 /// Blinds a plain message representative `m < n` modulo the public modulus `n` before any CRT
 /// reduction: `m_blind = m * r^e mod n`.
 priv fn rsa_ct_blind_n_base(
@@ -769,15 +831,9 @@ priv fn rsa_ct_blind_n_base(
     na: [u64; 66], kn_limbs: u64, rrn: [u64; 66], n0n: u64,
     mut m_blind: [u64; 66],
 ) requires e_bytes.len > 0 && e_bytes.len <= 8 && be_uint(e_bytes, 0, e_bytes.len) > 0 && kn_limbs >= 1 && kn_limbs < RSA_CT_LIMBS {
-    let r_m: [u64; 66] = [0; 66]
     let r_e: [u64; 66] = [0; 66]
-    let w: [u64; 133] = [0; 133]
-    defer rsa_ct_wipe(mut r_m)
     defer rsa_ct_wipe(mut r_e)
-    defer std.mem.volatile_zero_slice(mut w)
-    // `e` is public: only its set bits cost a multiplication. `r` is secret and steers nothing.
-    rsa_ct_mul_mod(mut r_m, r, rrn, na, kn_limbs, n0n)
-    rsa_mont_pow(mut r_e[0..kn_limbs], r_m[0..kn_limbs], be_uint(e_bytes, 0, e_bytes.len), na[0..kn_limbs], n0n, mut w)
+    rsa_ct_pow_e_mont(r, e_bytes, na, kn_limbs, rrn, n0n, mut r_e)
     // `r_e` is in Montgomery form and `m` is not, so their product is out of it.
     rsa_ct_mul_mod(mut m_blind, m, r_e, na, kn_limbs, n0n)
 }
@@ -924,13 +980,21 @@ priv fn rsa_ct_inv_mod(mut out: [u64; 66], a: [u64; 66], n: [u64; 66], k: u64, n
 }
 
 /// Computes `em^d mod n` as `k` big-endian bytes using constant-time full mod-`n` base blinding
-/// (Kocher 1996) and exponent-blinded CRT. Samples invertible `r` in `[2, n - 1]` from a PRK over
+/// (Kocher 1996) and CRT. Samples invertible `r` in `[2, n - 1]` from a PRK over
 /// `blind_seed`, `secret`, and `em`, blinds `m_blind = em * r^e mod n` before any reduction modulo
-/// `p`/`q`, runs exponent-blinded CRT exponentiation and Garner recombination to obtain
+/// `p`/`q`, runs constant-time CRT exponentiation and Garner recombination to obtain
 /// `s_blind = m_blind^d mod n`, and unblinds afterward via `s = s_blind * r^-1 mod n` after
-/// verifying `r * r^-1 == 1 (mod n)` and `q * q_inv == 1 (mod p)`. Fails closed with `BadSignature` when `em >= n`, when the
+/// verifying `r * r^-1 == 1 (mod n)` and `q * q_inv == 1 (mod p)`. The exponents themselves are
+/// not blinded: as in OpenSSL and BoringSSL, constant-time code is what keeps them from timing. Fails closed with `BadSignature` when `em >= n`, when the
 /// blinding factor cannot be inverted, or when cached CRT parameters are inconsistent.
 priv fn rsa_crt_sign(secret: [u8], em: [u8], blind_seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
+    let none: Vec<std.sync.Atomic<u64>> = []
+    rsa_crt_sign_blind(secret, em, blind_seed, none.view_of())?
+}
+
+/// [[rsa_crt_sign]] with the key's blinding cache `blind` (see [[RSA_BLIND_LOCK]]): its pair when it
+/// has one free, else a new one drawn here, whose square it then keeps.
+priv fn rsa_crt_sign_blind(secret: [u8], em: [u8], blind_seed: [u8; 32], blind: [std.sync.Atomic<u64>]) -> Vec<u8> fails { BadSignature } {
     if !rsa_secret_wellformed(secret) { fail BadSignature {} }
     let k: u64 = rsa_secret_k(secret)
     let n_bytes: [u8] = rsa_secret_n(secret)
@@ -1015,35 +1079,50 @@ priv fn rsa_crt_sign(secret: [u8], em: [u8], blind_seed: [u8; 32]) -> Vec<u8> fa
     let em_ok: u64 = rsa_ct_less_bit(ema, na, kn_limbs)
     mont_copy_if(em_ok ^ 1, mut ema, zero, kn_limbs)
 
+    // Full mod-n base blinding before any mod-p / mod-q reduction or Montgomery entry, by the pair
+    // `r^e R`, `r^-1 R`: the cached one, or a new one. Which of the two is no secret.
     let ikm: [u8; 32] = [0; 32]
     let prk: [u8; 32] = [0; 32]
     defer zeroize_bytes(mut ikm)
     defer zeroize_bytes(mut prk)
-    let sha: std.crypto.Sha256 = std.crypto.Sha256.new()
-    sha.update(rsa_secret_entropy(secret))
-    sha.update(em)
-    sha.finish_into_wipe(mut ikm)
-    hkdf_extract(HashAlg.Sha256, blind_seed, ikm, mut prk)
-
-    // Full mod-n base blinding before any mod-p / mod-q reduction or Montgomery entry.
-    let r_ok: u64 = rsa_ct_sample_blind_n(prk, na, rrn, n0n, kn_limbs, pa, rrp, n0p, qa, rrq, n0q, k_crt, mut r, mut r_p, mut r_q)
-    rsa_ct_blind_n_base(r, e_bytes, ema, na, kn_limbs, rrn, n0n, mut m_blind)
-    // r^-1 mod p and mod q, joined: two inversions half as long cost about half of one mod n.
-    rsa_ct_inv_mod(mut cp, r_p, pa, k_crt, n0p)
-    rsa_ct_inv_mod(mut cq, r_q, qa, k_crt, n0q)
-    rsa_ct_garner(mut r_inv, cp, cq, pa, qa, qia, rrp, n0p, k_crt, kn_limbs)
-    rsa_ct_mul_plain_mod(mut inv_check, r, r_inv, na, kn_limbs, rrn, n0n)
-    let inv_ok: u64 = rsa_ct_eq_bit(inv_check, one, kn_limbs)
+    let r_e: [u64; 66] = [0; 66]
+    let r_inv_m: [u64; 66] = [0; 66]
+    defer rsa_ct_wipe(mut r_e)
+    defer rsa_ct_wipe(mut r_inv_m)
+    let r_ok: u64 = 1
+    let inv_ok: u64 = 1
+    let fresh: bool = !rsa_blind_take(blind, na, kn_limbs, n0n, mut r_e, mut r_inv_m)
+    if fresh {
+        let sha: std.crypto.Sha256 = std.crypto.Sha256.new()
+        sha.update(rsa_secret_entropy(secret))
+        sha.update(em)
+        sha.finish_into_wipe(mut ikm)
+        hkdf_extract(HashAlg.Sha256, blind_seed, ikm, mut prk)
+        r_ok = rsa_ct_sample_blind_n(prk, na, rrn, n0n, kn_limbs, pa, rrp, n0p, qa, rrq, n0q, k_crt, mut r, mut r_p, mut r_q)
+        rsa_ct_pow_e_mont(r, e_bytes, na, kn_limbs, rrn, n0n, mut r_e)
+        // r^-1 mod p and mod q, joined: two inversions half as long cost about half of one mod n.
+        rsa_ct_inv_mod(mut cp, r_p, pa, k_crt, n0p)
+        rsa_ct_inv_mod(mut cq, r_q, qa, k_crt, n0q)
+        rsa_ct_garner(mut r_inv, cp, cq, pa, qa, qia, rrp, n0p, k_crt, kn_limbs)
+        rsa_ct_mul_plain_mod(mut inv_check, r, r_inv, na, kn_limbs, rrn, n0n)
+        inv_ok = rsa_ct_eq_bit(inv_check, one, kn_limbs)
+        rsa_ct_mul_mod(mut r_inv_m, r_inv, rrn, na, kn_limbs, n0n)
+        // Kept whether or not `r` was good, so nothing branches on it: a bad one fails this signature
+        // and the next, whose failed check makes the key forget it.
+        rsa_blind_give(blind, r_e, r_inv_m, na, kn_limbs, n0n)
+    }
+    // `r_e` is in Montgomery form and `ema` is not, so their product is out of it.
+    rsa_ct_mul_mod(mut m_blind, ema, r_e, na, kn_limbs, n0n)
     // The key's own inverse is checked too: Garner's step would turn a wrong one into a wrong `s`.
     rsa_ct_mul_plain_mod(mut inv_check, qa, qia, pa, k_crt, rrp, n0p)
     let qi_ok: u64 = rsa_ct_eq_bit(inv_check, one, k_crt)
 
     rsa_ct_mod_mont(mut cp, m_blind, kn_limbs, pa, k_crt, rrp, n0p)
     rsa_ct_mod_mont(mut cq, m_blind, kn_limbs, qa, k_crt, rrq, n0q)
-    rsa_ct_blind_exp_mod_p(mut m1, cp, dpa, pa, k_crt, rrp, n0p, prk, "rsa blind b dp")
-    rsa_ct_blind_exp_mod_p(mut m2, cq, dqa, qa, k_crt, rrq, n0q, prk, "rsa blind b dq")
+    rsa_ct_exp_mod_bits(mut m1, cp, dpa, 64 * k_crt, pa, k_crt, rrp, n0p)
+    rsa_ct_exp_mod_bits(mut m2, cq, dqa, 64 * k_crt, qa, k_crt, rrq, n0q)
     rsa_ct_garner(mut s_blind, m1, m2, pa, qa, qia, rrp, n0p, k_crt, kn_limbs)
-    rsa_ct_mul_plain_mod(mut s, s_blind, r_inv, na, kn_limbs, rrn, n0n)
+    rsa_ct_mul_mod(mut s, s_blind, r_inv_m, na, kn_limbs, n0n)
 
     let n0p_ok: u64 = std.crypto.ct_is_zero_u64(pa[0].wrapping_mul(n0p) ^ 0xffffffffffffffffu64)
     let n0q_ok: u64 = std.crypto.ct_is_zero_u64(qa[0].wrapping_mul(n0q) ^ 0xffffffffffffffffu64)
@@ -1137,6 +1216,11 @@ priv fn rsa_ct_pub_modpow_into(base: [u8], exp: u64, n: [u8], rr: [u64; 66], mut
     mont_load_be(mut m[0..k], n)
     mont_load_be(mut x[0..k], base)
     let n0inv: u64 = mont_n0inv(m[0])
+    if mv_digits(k) != 0 && rsa_ct_less_bit(x, m, k) == 1 {
+        mv_pow_public(mut acc, x, exp, m, k, rr, n0inv)
+        mont_store_be_slice(acc[0..k], mut out)
+        return
+    }
     mont_mul_raw(mut w[0..k + 1], rr[0..k], x[0..k], m[0..k], k, n0inv)
     mont_reduce(mut x[0..k], w[0..k + 1], m[0..k], k)
     rsa_mont_pow(mut acc[0..k], x[0..k], exp, m[0..k], n0inv, mut w)
@@ -1147,6 +1231,13 @@ priv fn rsa_ct_pub_modpow_into(base: [u8], exp: u64, n: [u8], rr: [u64; 66], mut
 
 priv fn rsa_pss_sign_secret(secret: [u8], hash: HashAlg, digest: [u8], salt: [u8], blind_seed: [u8; 32]) -> Vec<u8> fails { BadSignature }
     requires digest.len == hash.len() && salt.len == hash.len() {
+    let none: Vec<std.sync.Atomic<u64>> = []
+    rsa_pss_sign_secret_blind(secret, hash, digest, salt, blind_seed, none.view_of())?
+}
+
+/// [[rsa_pss_sign_secret]] with the key's blinding cache (see [[RSA_BLIND_LOCK]]).
+priv fn rsa_pss_sign_secret_blind(secret: [u8], hash: HashAlg, digest: [u8], salt: [u8], blind_seed: [u8; 32], blind: [std.sync.Atomic<u64>]) -> Vec<u8> fails { BadSignature }
+    requires digest.len == hash.len() && salt.len == hash.len() {
     if !rsa_secret_wellformed(secret) { fail BadSignature {} }
     let k: u64 = rsa_secret_k(secret)
     let n: [u8] = rsa_secret_n(secret)
@@ -1156,7 +1247,7 @@ priv fn rsa_pss_sign_secret(secret: [u8], hash: HashAlg, digest: [u8], salt: [u8
     let padded: [u8; 512] = [0; 512]
     defer zeroize_bytes(mut padded)
     rsa_pss_em_into(hash, digest, salt, em_len, em_bits, mut padded[k - em_len..k])
-    let signature: Vec<u8> = rsa_crt_sign(secret, padded[0..k], blind_seed)?
+    let signature: Vec<u8> = rsa_crt_sign_blind(secret, padded[0..k], blind_seed, blind)?
     let check: [u8; 512] = [0; 512]
     defer zeroize_bytes(mut check[0..k])
     let ok: bool = rsa_key_ok(n, e) && k <= 512 && rsa_below(signature.view_of(), n)
@@ -1172,6 +1263,7 @@ priv fn rsa_pss_sign_secret(secret: [u8], hash: HashAlg, digest: [u8], salt: [u8
         }
     }
     if !ok {
+        rsa_blind_forget(blind)
         std.crypto.Wipe.wipe_in_place(mut signature)
         fail BadSignature {}
     }
@@ -1197,10 +1289,10 @@ pub fn rsa_pss_sign(key: ServerKey, hash: HashAlg, digest: [u8], salt: [u8]) -> 
     sha.update(salt)
     sha.update(digest)
     sha.finish_into_wipe(mut blind_seed)
-    rsa_pss_sign_secret(secret, hash, digest, salt, blind_seed)?
+    rsa_pss_sign_secret_blind(secret, hash, digest, salt, blind_seed, key.blind.view_of())?
 }
 
-priv fn rsa_pss_sign_message_secret(secret: [u8], hash: HashAlg, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
+priv fn rsa_pss_sign_message_secret(secret: [u8], blind: [std.sync.Atomic<u64>], hash: HashAlg, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
     let n: u64 = hash.len()
     let digest: [u8; 64] = [0; 64]
     defer zeroize_bytes(mut digest)
@@ -1208,13 +1300,13 @@ priv fn rsa_pss_sign_message_secret(secret: [u8], hash: HashAlg, msg: [u8], seed
     let salt: [u8; 64] = [0; 64]
     defer zeroize_bytes(mut salt)
     rsa_pss_salt_into(seed, hash, digest[0..n], mut salt[0..n])
-    rsa_pss_sign_secret(secret, hash, digest[0..n], salt[0..n], seed)?
+    rsa_pss_sign_secret_blind(secret, hash, digest[0..n], salt[0..n], seed, blind)?
 }
 
 /// Hashes `msg` with `hash` and signs it with a seed-derived deterministic PSS salt.
 pub fn rsa_pss_sign_message(key: ServerKey, hash: HashAlg, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
     rsa_pss_check_hash(key, hash)?
-    rsa_pss_sign_message_secret(key.secret.view_of(), hash, msg, seed)?
+    rsa_pss_sign_message_secret(key.secret.view_of(), key.blind.view_of(), hash, msg, seed)?
 }
 
 pub fn ServerKey.rsa_pss_sign(k: ServerKey, hash: HashAlg, digest: [u8], salt: [u8]) -> Vec<u8> fails { BadSignature }

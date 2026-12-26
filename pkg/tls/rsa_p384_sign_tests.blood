@@ -1600,8 +1600,8 @@ test "rsa_ct_sample_blind_n, rsa_ct_blind_n_base, and rsa_ct_inv_mod blind mod n
     // Full blinded CRT sign + unblind matches direct unblinded m^d mod n.
     let cp: [u64; 66] = [0; 66]; cp[0] = mb1[0] % 61
     let cq: [u64; 66] = [0; 66]; cq[0] = mb1[0] % 53
-    let m1: [u64; 66] = [0; 66]; rsa_ct_blind_exp_mod_p(mut m1, cp, dpa, pa, 1, rrp, n0p, prk1, "rsa blind b dp")
-    let m2: [u64; 66] = [0; 66]; rsa_ct_blind_exp_mod_p(mut m2, cq, dqa, qa, 1, rrq, n0q, prk1, "rsa blind b dq")
+    let m1: [u64; 66] = [0; 66]; rsa_ct_exp_mod_bits(mut m1, cp, dpa, 64, pa, 1, rrp, n0p)
+    let m2: [u64; 66] = [0; 66]; rsa_ct_exp_mod_bits(mut m2, cq, dqa, 64, qa, 1, rrq, n0q)
     let sb: [u64; 66] = [0; 66]; rsa_ct_garner(mut sb, m1, m2, pa, qa, qia, rrp, n0p, 1, 1)
     let want: [u64; 66] = [0; 66]; rsa_ct_exp_mod_bits(mut want, m, da, 12, na, 1, rrn, n0n)
     assert (sb[0] * ri1[0]) % 3233 == want[0]

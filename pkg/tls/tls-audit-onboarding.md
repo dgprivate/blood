@@ -351,8 +351,10 @@ keys), and RSA PKCS#1 v1.5 (certificate signature verification only).
 
 - **RSA-CRT blinding:** `pkg/tls/rsa_sign.blood` applies full mod-`n` base blinding
   (`m_blind = m * r^e mod n` before any mod-`p` / mod-`q` reduction, Montgomery entry, or Garner
-  recombination, unblinded afterward by `r_inv`) and independent 64-bit per-half exponent blinding
-  (`d + b * (prime - 1)`) derived via HKDF from the signing seed, key, and encoded message. A
+  recombination, unblinded afterward by `r_inv`). The pair `(r^e, r^-1)` is drawn via HKDF from
+  the signing seed, key, and encoded message, then kept in the key and squared after each
+  signature, with a new `r` every 32 (as OpenSSL's `BN_BLINDING`). Exponents are not blinded: the
+  CRT exponentiations are constant-time instead (`mont_vec.blood`, `mont_vec_k.blood`). A
   failed post-sign verification check wipes the candidate signature and fails closed with
   `BadSignature` (aborting a server handshake with `internal_error` before sending `ServerHello`).
 - **AES-GCM and constant-time CI coverage boundaries:** dynamic constant-time execution is Linux

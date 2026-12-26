@@ -89,7 +89,7 @@ priv fn hs_client_certificate_verify(mut flight: Flight, scheme: SigScheme, key:
     let marks = hs_open_certificate_verify(scheme, mut out)
     let signed: Result<(), BadSignature> = std.sync.Shared.with<SharedServerKey, Result<(), BadSignature>>(key.shared, { material =>
         try {
-            sign_scheme_raw_into(material.kind, material.secret.view_of(), scheme, signed_buf[0..len], flight.client_sign_seed, mut out)?
+            sign_scheme_raw_into(material.kind, material.secret.view_of(), material.blind.view_of(), scheme, signed_buf[0..len], flight.client_sign_seed, mut out)?
             .Ok(())
         } catch { error => .Err(error) }
     })

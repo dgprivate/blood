@@ -591,7 +591,8 @@ pub enum ServerName {
 @derive(Eq, Show, Copy)
 pub enum ServerKeyKind { Ed25519, P256, P384, Rsa { form: RsaForm } }
 
-pub struct ServerKey { priv guard: WipeGuard, priv kind: ServerKeyKind, priv secret: std.bytes.Bytes }
+/// `blind` is an RSA key's blinding cache (see [[RSA_BLIND_LOCK]]), empty for other kinds.
+pub struct ServerKey { priv guard: WipeGuard, priv kind: ServerKeyKind, priv secret: std.bytes.Bytes, priv blind: Vec<std.sync.Atomic<u64>> = [] }
 
 impl std.Show for ServerKey {
     fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
@@ -634,15 +635,21 @@ pub fn ServerKey.rsa(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: 
     rsa_push_slot(mut secret, dq, k)
     rsa_push_slot(mut secret, q_inv, k)
     secret.push_bytes(mont_cache.view_of())
-    ServerKey { guard: WipeGuard.new(), kind: .Rsa { form: .Rsae }, secret }
+    ServerKey { guard: WipeGuard.new(), kind: .Rsa { form: .Rsae }, secret, blind: rsa_blind_new(k) }
 }
 
 pub fn ServerKey.kind(k: ServerKey) -> ServerKeyKind { k.kind }
 
-pub fn ServerKey.duplicate(k: ServerKey) -> ServerKey { ServerKey { guard: WipeGuard.new(), kind: k.kind, secret: k.secret.clone() } }
+pub fn ServerKey.duplicate(k: ServerKey) -> ServerKey {
+    let blind: Vec<std.sync.Atomic<u64>> = if k.blind.len() == 0 { [] } else { std.Vec.zeroed_atomic_u64(k.blind.len()) }
+    ServerKey { guard: WipeGuard.new(), kind: k.kind, secret: k.secret.clone(), blind }
+}
 
 /// Zeroes `k`'s private key buffer in place while keeping its linear `WipeGuard` armed.
-pub fn ServerKey.zeroize(mut k: ServerKey) { zeroize_buffer(mut k.secret) }
+pub fn ServerKey.zeroize(mut k: ServerKey) {
+    zeroize_buffer(mut k.secret)
+    rsa_blind_wipe(k.blind.view_of())
+}
 
 /// Consumes `k`'s linear `WipeGuard` after in-place zeroization.
 priv fn ServerKey.disarm(move k: ServerKey) {
@@ -787,7 +794,7 @@ priv fn sign_rsa_hash(scheme: SigScheme) -> HashAlg {
 /// Appends the raw signature for `(kind, secret, scheme)` over `msg` directly into `out`.
 /// Ed25519, P-256, and P-384 write straight into `out` without an intermediate `Vec<u8>`;
 /// RSA-PSS still delegates to `rsa_pss_sign_message_secret`.
-priv fn sign_scheme_raw_into(kind: ServerKeyKind, secret: [u8], scheme: SigScheme, msg: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { BadSignature } {
+priv fn sign_scheme_raw_into(kind: ServerKeyKind, secret: [u8], blind: [std.sync.Atomic<u64>], scheme: SigScheme, msg: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { BadSignature } {
     if !sign_scheme_fits(kind, scheme) { fail BadSignature {} }
     match kind {
         ServerKeyKind.Ed25519 => {
@@ -815,16 +822,22 @@ priv fn sign_scheme_raw_into(kind: ServerKeyKind, secret: [u8], scheme: SigSchem
             zeroize_bytes(mut digest)
         }
         .Rsa => {
-            let sig: Vec<u8> = rsa_pss_sign_message_secret(secret, sign_rsa_hash(scheme), msg, seed)?
+            let sig: Vec<u8> = rsa_pss_sign_message_secret(secret, blind, sign_rsa_hash(scheme), msg, seed)?
             out.push_bytes(sig.view_of())
         }
     }
 }
 
 priv fn sign_scheme_raw(kind: ServerKeyKind, secret: [u8], scheme: SigScheme, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
+    let none: Vec<std.sync.Atomic<u64>> = []
+    sign_scheme_raw_blind(kind, secret, none.view_of(), scheme, msg, seed)?
+}
+
+/// [[sign_scheme_raw]] with an RSA key's blinding cache.
+priv fn sign_scheme_raw_blind(kind: ServerKeyKind, secret: [u8], blind: [std.sync.Atomic<u64>], scheme: SigScheme, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
     if kind is .Rsa {
         if !sign_scheme_fits(kind, scheme) { fail BadSignature {} }
-        return rsa_pss_sign_message_secret(secret, sign_rsa_hash(scheme), msg, seed)?
+        return rsa_pss_sign_message_secret(secret, blind, sign_rsa_hash(scheme), msg, seed)?
     }
     let cap: u64 = match kind {
         ServerKeyKind.Ed25519 => 64
@@ -832,12 +845,12 @@ priv fn sign_scheme_raw(kind: ServerKeyKind, secret: [u8], scheme: SigScheme, ms
         _ => 104
     }
     let out = std.bytes.Bytes.with_capacity(cap)
-    sign_scheme_raw_into(kind, secret, scheme, msg, seed, mut out)?
+    sign_scheme_raw_into(kind, secret, blind, scheme, msg, seed, mut out)?
     out.into_vec()
 }
 
 pub fn ServerKey.sign_scheme(k: ServerKey, scheme: SigScheme, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
-    sign_scheme_raw(k.kind, k.secret.view_of(), scheme, msg, seed)?
+    sign_scheme_raw_blind(k.kind, k.secret.view_of(), k.blind.view_of(), scheme, msg, seed)?
 }
 pub struct ServerIdentity {
     pub chain: Vec<Vec<u8>>
@@ -994,7 +1007,7 @@ pub fn ServerConfig.wipe(move cfg: ServerConfig) {
 /// `Portable` and `!Shareable`, so `TlsServer.from_config` moves validated keys here once by
 /// disarming `WipeGuard`. The `Shared` handle itself stays `linear`, and `srv_release_config`
 /// wipes every `secret` in `Shared.release_with` when the last reference drops.
-priv struct SharedServerKey { priv kind: ServerKeyKind, priv secret: std.bytes.Bytes }
+priv struct SharedServerKey { priv kind: ServerKeyKind, priv secret: std.bytes.Bytes, priv blind: Vec<std.sync.Atomic<u64>> = [] }
 
 priv struct SharedServerIdentity { priv chain: Vec<Vec<u8>>, priv key: SharedServerKey, priv names: Vec<str> }
 
@@ -1010,13 +1023,14 @@ priv struct SharedServerConfig {
 }
 
 priv fn srv_share_key(move k: ServerKey) -> SharedServerKey {
-    let ServerKey { guard, kind, secret } = k
+    let ServerKey { guard, kind, secret, blind } = k
     tls.internal.disarm_wipe_guard(move guard)
-    SharedServerKey { kind, secret }
+    SharedServerKey { kind, secret, blind }
 }
 
 priv fn srv_wipe_shared_key(move k: SharedServerKey) {
     zeroize_buffer(mut k.secret)
+    rsa_blind_wipe(k.blind.view_of())
 }
 
 priv fn srv_share_config(move cfg: ServerConfig) -> SharedServerConfig {
