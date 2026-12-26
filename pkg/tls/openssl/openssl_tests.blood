@@ -623,7 +623,7 @@ test "DNS loopback negotiates TLS 1.3 and exercises seal, open_record, key updat
         for want in tls.SIG_CERT_ONLY { assert default_sigs.contains(want) }
         assert peer.suite == .Aes128GcmSha256
         assert peer.group == .X25519
-        assert peer.scheme == .EcdsaP256Sha256
+        assert peer.scheme == .Some(.EcdsaP256Sha256)
         assert peer.alpn == .Some("h2")
         assert peer.chain_len == 1
         assert peer.not_after == TEST_NOT_AFTER_SECS
@@ -876,7 +876,7 @@ test "Ed25519 chain, wildcards, pinned anchors, duplicate anchors, and sig_schem
         let custom_sigs = client_hello_sigalgs(ed_ch.view_of()) ?? []
         assert custom_sigs == [0x0807, 0x0401, 0x0501, 0x0601]
         for want in tls.SIG_CERT_ONLY { assert custom_sigs.contains(want) }
-        assert peer.scheme == .Ed25519
+        assert peer.scheme == .Some(.Ed25519)
         assert peer.chain_len == 2
         assert peer.not_after == ED_NOT_AFTER_SECS
 

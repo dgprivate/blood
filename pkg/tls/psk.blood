@@ -1,0 +1,567 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Pre-shared keys (RFC 8446 §2.2, §4.2.11): binders, external keys, and session tickets. Only
+/// `psk_dhe_ke` (§4.2.9) is spoken, so every session keeps its own (EC)DHE secret and a stolen
+/// key or ticket opens no recorded traffic. There is no 0-RTT.
+///
+/// A ticket is the server's own state, sealed: the server keeps nothing per session. It carries
+/// what the first handshake proved, and what may have changed since is judged again when it comes
+/// back: the client's certificate path, revocation included, the name asked for, and its age.
+/// Tests: psk_tests.blood.
+namespace tls
+
+/// How long a ticket is good for at most, and how long resumption may follow resumption before
+/// certificates are exchanged again (§4.6.1): seven days.
+pub const TICKET_MAX_LIFETIME: u32 = 604800
+
+/// Identities of one ClientHello a server looks at: each costs a decryption, or a lookup.
+priv const PSK_MAX_TRIED: u64 = 5
+/// The longest ticket a client keeps. One is sent back in ClientHello, whose extensions share
+/// 16 bits of length (§4.1.2).
+priv const TICKET_MAX_KEPT: u64 = 16384
+/// The longest client Certificate message put into a ticket; a session with a longer one is not
+/// resumed.
+priv const TICKET_MAX_CERT: u64 = 12288
+priv const TICKET_SALT_LEN: u64 = 32
+priv const TICKET_VERSION: u8 = 1
+
+/// Whether a server takes pre-shared keys provisioned outside TLS. It asks its caller for each
+/// one: see `ServerHandshake.psk_wanted`.
+@derive(Eq, Show, Copy)
+pub enum PskPolicy {
+    /// Never; a client that offers one is served by certificate.
+    Off
+    /// When the caller knows an identity; otherwise by certificate.
+    Optional
+    /// Always. The server needs no certificate, and a client without a known key is refused.
+    Required
+}
+
+/// Session tickets (§4.6.1) sealed under `key`, 32 random bytes. Servers that share the key
+/// resume each other's sessions, and a new key ends every ticket sealed under the old one.
+/// Handshakes started without a time (`TlsServer.handshake`) neither take nor send tickets.
+pub struct TicketPolicy {
+    priv key: std.bytes.Bytes
+    /// Seconds, from 1 to `TICKET_MAX_LIFETIME`.
+    priv lifetime: u32
+}
+
+pub fn TicketPolicy.new(key: [u8; 32], lifetime: u32 = 7200) -> TicketPolicy {
+    TicketPolicy { key: psk_secret(key), lifetime }
+}
+
+/// A secret in a buffer of its own, which one wipe reaches wherever the owner has moved.
+priv fn psk_secret(bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    out.push_bytes(bytes)
+    out
+}
+
+impl std.Show for TicketPolicy {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+/// How the peer of an established connection was authenticated.
+@derive(Eq, Show, Copy)
+pub enum PeerAuth {
+    Certificate
+    /// By the certificate of an earlier handshake this session resumes.
+    Resumed
+    /// By a pre-shared key provisioned outside TLS.
+    ExternalPsk
+}
+
+/// An identity and key a client was given outside TLS, used with SHA-256 (§4.2.11). Only the
+/// Early Secret is kept, which is all TLS computes with. A key must have at least 128 bits of
+/// entropy: a low-entropy one, a password, can be guessed from one recorded handshake (RFC 9257 §4).
+pub struct ExternalPsk { priv identity: Vec<u8>, priv early: std.bytes.Bytes }
+
+impl std.Show for ExternalPsk {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+/// `None` when `identity` is empty or over 8192 bytes, or `key` is empty.
+pub fn ExternalPsk.new(identity: [u8], key: [u8]) -> Option<ExternalPsk> {
+    if identity.len == 0 || identity.len > 8192 || key.len == 0 { return .None }
+    .Some(ExternalPsk { identity: std.slice.to_vec(identity), early: psk_early(HashAlg.Sha256, key) })
+}
+
+/// Zeroes the key in place.
+pub fn ExternalPsk.zeroize(mut p: ExternalPsk) { zeroize_buffer(mut p.early) }
+
+/// A session a client can resume: `Session.take_ticket` makes one, `Client.resume` spends it. It
+/// is as good as the key it holds, and resumes only toward the name, trust store, revocation
+/// lists and client identity it was made with. Offer each one once: a server or an observer can
+/// link two connections that show the same ticket (§C.4).
+pub struct SessionTicket {
+    priv ticket: Vec<u8>
+    priv psk: std.bytes.Bytes
+    priv suite: CipherSuite
+    priv age_add: u32
+    priv lifetime: u32
+    priv received: std.time.Timestamp
+    priv past: PskPast
+}
+
+impl std.Show for SessionTicket {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+/// Zeroes the ticket's key in place.
+pub fn SessionTicket.zeroize(mut t: SessionTicket) { zeroize_buffer(mut t.psk) }
+
+/// What the handshake that began a chain of resumptions proved, as the client keeps it.
+priv struct PskPast {
+    priv name: ServerName
+    /// `TrustStore.fingerprint` and the digest of the client's own leaf (zeros without one).
+    priv roots: [u8; 32]
+    priv identity: [u8; 32]
+    priv scheme: SigScheme
+    priv chain_len: u8
+    priv not_after: i64
+    /// When certificates were last exchanged, in Unix seconds.
+    priv since: i64
+}
+
+/// The one key a ClientHello offers.
+priv struct PskOffer {
+    priv identity: Vec<u8>
+    priv age: u32
+    priv hash: HashAlg
+    priv early: std.bytes.Bytes
+    /// What is being resumed; `None` for an external key.
+    priv past: Option<PskPast>
+}
+
+/// What a client session needs to turn a NewSessionTicket into a `SessionTicket`.
+priv struct PskResume { priv master: std.bytes.Bytes, priv past: PskPast }
+
+/// Early Secret = HKDF-Extract(0, PSK) (§7.1).
+priv fn psk_early(hash: HashAlg, key: [u8]) -> std.bytes.Bytes requires hash.len() <= 48 {
+    let n = hash.len()
+    let slot: [u8; 48] = [0; 48]
+    hkdf_extract(hash, "", key, mut slot[0..n])
+    let out = psk_secret(slot[0..n])
+    zeroize_bytes(mut slot)
+    out
+}
+
+/// A PskBinderEntry (§4.2.11.2): the Finished MAC over the transcript up to the binders, keyed
+/// from the Early Secret under a label that keeps external keys and tickets apart.
+priv fn psk_binder(hash: HashAlg, early: [u8], external: bool, transcript_hash: [u8], mut out: [u8])
+    requires hash.len() <= 48 && early.len == hash.len() && transcript_hash.len == hash.len() && out.len == hash.len() {
+    let n = hash.len()
+    let empty: [u8; 48] = [0; 48]
+    hash_into(hash, "", mut empty[0..n])
+    let key: [u8; 48] = [0; 48]
+    derive_secret(hash, early, if external { "ext binder" } else { "res binder" }, empty[0..n], mut key[0..n])
+    finished_mac(hash, key[0..n], transcript_hash, mut out)
+    zeroize_bytes(mut key)
+}
+
+/// The key a ticket stands for (§4.6.1).
+priv fn psk_of_ticket(hash: HashAlg, resumption_master: [u8], nonce: [u8]) -> std.bytes.Bytes
+    requires hash.len() <= 48 && resumption_master.len == hash.len() && nonce.len <= 255 {
+    let slot: [u8; 48] = [0; 48]
+    hkdf_expand_label(hash, resumption_master, "resumption", nonce, mut slot[0..hash.len()])
+    let out = psk_secret(slot[0..hash.len()])
+    zeroize_bytes(mut slot)
+    out
+}
+
+/// The bytes `hs_push_psk` appends.
+priv fn psk_ext_len(offer: PskOffer) -> u64 { 4 + 2 + 2 + offer.identity.len() + 4 + 2 + 1 + offer.hash.len() }
+
+/// Appends pre_shared_key (§4.2.11), always the last extension, with a zero binder in place:
+/// `hs_bind` writes the real one once every length before it is final.
+priv fn hs_push_psk(offer: PskOffer, mut out: std.bytes.Bytes) {
+    let ext = hs_open_ext(mut out, HsExt.PreSharedKey)
+    let ids = hs_open_len(mut out, 2)
+    let id = hs_open_len(mut out, 2)
+    out.push_bytes(offer.identity.view_of())
+    hs_close_len(mut out, id, 2)
+    out.push_u32_be(offer.age)
+    hs_close_len(mut out, ids, 2)
+    let binders = hs_open_len(mut out, 2)
+    let one = hs_open_len(mut out, 1)
+    for _ in 0..offer.hash.len() { out.push_byte(0) }
+    hs_close_len(mut out, one, 1)
+    hs_close_len(mut out, binders, 2)
+    hs_close_len(mut out, ext, 2)
+}
+
+/// Writes the binder of a ClientHello that ends `out`. `out` holds the whole transcript: after a
+/// HelloRetryRequest the first hello's hash and the request come before the second hello (§4.2.11.2).
+priv fn hs_bind(offer: PskOffer, mut out: std.bytes.Bytes) {
+    let n = offer.hash.len()
+    let end = out.len()
+    let digest: [u8; 64] = [0; 64]
+    hash_into(offer.hash, out.view_of()[0..end - n - 3], mut digest[0..n])
+    let binder: [u8; 48] = [0; 48]
+    psk_binder(offer.hash, offer.early.view_of(), offer.past is .None, digest[0..n], mut binder[0..n])
+    for i in 0..n { out.set(end - n + i, binder[i]) }
+}
+
+/// The digest that ties a ticket to the certificate the client would answer a request with.
+priv fn hs_identity_digest(cfg: ClientHandshakeConfig) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    if cfg.client_identity is .Some(identity) { hash_into(HashAlg.Sha256, identity.chain[0].view_of(), mut out) }
+    out
+}
+
+/// The offer `ticket` makes at `now` under `cfg`, or `None` when it no longer speaks for this
+/// connection: another name, trust store, set of lists or client identity; past its lifetime, the
+/// server certificate's or a revocation list's; or a clock that went backwards.
+priv fn hs_ticket_offer(cfg: ClientHandshakeConfig, ticket: SessionTicket, now: std.time.Timestamp) -> Option<PskOffer> {
+    let (roots, lists_until) = std.sync.Shared.with<TrustStore, ([u8; 32], Option<i64>)>(cfg.roots, { roots =>
+        (roots.fingerprint(), match roots.crls { .Some(check) => check.store.next_update(), .None => .None })
+    })
+    let past = ticket.past
+    if past.name != cfg.server_name || past.roots != roots || past.identity != hs_identity_digest(cfg) { return .None }
+    let when = x509_seconds(now)
+    if lists_until is .Some(at) && when > at { return .None }
+    if when > past.not_after || when < past.since || when - past.since > TICKET_MAX_LIFETIME.to_i64() { return .None }
+    if now.ns < ticket.received.ns { return .None }
+    let age_ms = ((now.ns - ticket.received.ns) / 1000000).to_u64()
+    if age_ms > ticket.lifetime.to_u64() * 1000 { return .None }
+    let hash = ticket.suite.hash()
+    .Some(PskOffer {
+        identity: ticket.ticket.clone(),
+        // obfuscated_ticket_age (§4.2.11.1): modulo 2^32.
+        age: ((age_ms + ticket.age_add.to_u64()) & 0xffff_ffff).to_u32(),
+        hash, early: psk_early(hash, ticket.psk.view_of()), past: .Some(past.clone()),
+    })
+}
+
+/// Takes the ticket the server last sent, received by `now`: call it when the connection has been
+/// read from, since tickets follow the handshake, and before it is closed or aborted, which drops
+/// the ticket. `None` without `ClientConfig.resumption`, before
+/// a ticket came, or once it was taken.
+pub fn Session.take_ticket(mut s: Session, now: std.time.Timestamp) -> Option<SessionTicket> {
+    let taken: Option<SessionTicket> = std.mem.replace<Option<SessionTicket>>(mut s.state.ticket, .None)
+    match move taken {
+        .Some(ticket) => { ticket.received = now; .Some(ticket) }
+        .None => .None
+    }
+}
+
+/// What a server puts in a ticket.
+priv struct TicketState {
+    priv suite: CipherSuite
+    priv psk: std.bytes.Bytes
+    /// When this ticket was made and when certificates were last exchanged, in Unix seconds.
+    priv created: i64
+    priv since: i64
+    /// The server_name asked for, empty when none was (§4.6.1).
+    priv name: Vec<u8>
+    /// The client's Certificate message and the scheme it signed with, when it sent one.
+    priv cert: Vec<u8> = []
+    priv scheme: Option<SigScheme> = .None
+}
+
+/// The AES-256-GCM key and nonce of one ticket, from its own salt: no two tickets share a key, so
+/// random salts are safe for any number of them.
+priv fn ticket_key(key: [u8], salt: [u8], mut out: [u8; 44]) requires key.len == 32 && salt.len == TICKET_SALT_LEN {
+    let info: [u8; 48] = [0; 48]
+    let _ = std.slice.copy_bytes(mut info[0..16], "blood tls ticket")
+    let _ = std.slice.copy_bytes(mut info[16..48], salt)
+    hkdf_expand(HashAlg.Sha256, key, info, mut out)
+}
+
+/// salt || AES-256-GCM(state).
+priv fn ticket_seal(key: [u8], salt: [u8; 32], state: TicketState, mut out: std.bytes.Bytes)
+    requires key.len == 32 && state.psk.len() == state.suite.hash().len() && state.name.len() <= 255 && state.cert.len() <= TICKET_MAX_CERT {
+    let n = state.suite.hash().len()
+    let plain = std.bytes.Bytes.with_capacity(32 + n + state.name.len() + state.cert.len())
+    plain.push_byte(TICKET_VERSION)
+    push_be16(mut plain, state.suite.code())
+    plain.push_u64_be(state.created.to_u64())
+    plain.push_u64_be(state.since.to_u64())
+    plain.push_bytes(state.psk.view_of())
+    plain.push_byte(state.name.len().to_u8())
+    plain.push_bytes(state.name.view_of())
+    push_be16(mut plain, match state.scheme { .Some(s) => s.code(), .None => 0 })
+    push_be16(mut plain, state.cert.len().to_u16())
+    plain.push_bytes(state.cert.view_of())
+    let okm: [u8; 44] = [0; 44]
+    ticket_key(key, salt, mut okm)
+    let aead = AeadKey.new(AeadAlg.Aes256Gcm, okm[0..32])
+    let nonce: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut nonce, okm[32..44])
+    out.push_bytes(salt)
+    aead.seal(nonce, "", plain.view_of(), mut out)
+    aead.zeroize()
+    tls.internal.disarm_aead_key(move aead)
+    zeroize_bytes(mut okm)
+    plain.zeroize()
+}
+
+/// Opens what `ticket_seal` made. Anything else, a ticket of another key included, is `None`.
+priv fn ticket_open(key: [u8], ticket: [u8]) -> Option<TicketState> requires key.len == 32 {
+    if ticket.len < TICKET_SALT_LEN + AEAD_TAG_LEN { return .None }
+    let okm: [u8; 44] = [0; 44]
+    ticket_key(key, ticket[0..TICKET_SALT_LEN], mut okm)
+    let aead = AeadKey.new(AeadAlg.Aes256Gcm, okm[0..32])
+    let nonce: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut nonce, okm[32..44])
+    let plain = std.bytes.Bytes.with_capacity(ticket.len)
+    let opened: bool = try { aead.open(nonce, "", ticket[TICKET_SALT_LEN..ticket.len], mut plain)?; true } catch { BadTag { .. } => false }
+    aead.zeroize()
+    tls.internal.disarm_aead_key(move aead)
+    zeroize_bytes(mut okm)
+    let state: Option<TicketState> = if opened {
+        try { .Some(ticket_read(plain.view_of())?) } catch { RuleBroken { .. } => .None }
+    } else { .None }
+    plain.zeroize()
+    state
+}
+
+priv fn ticket_read(d: [u8]) -> TicketState fails { RuleBroken } {
+    let r = HsReader { at: 0, end: d.len }
+    if hs_u8(mut r, d)? != TICKET_VERSION { fail RuleBroken { rule: .Decode } }
+    let suite = CipherSuite.from_code(hs_u16(mut r, d)?) ?? fail RuleBroken { rule: .Decode }
+    let created = be_uint(d, hs_take(mut r, 8)?, 8).to_i64()
+    let since = be_uint(d, hs_take(mut r, 8)?, 8).to_i64()
+    let n = suite.hash().len()
+    let at = hs_take(mut r, n)?
+    let name = hs_vec(mut r, d, 1)?
+    let scheme = SigScheme.from_code(hs_u16(mut r, d)?)
+    let cert = hs_vec(mut r, d, 2)?
+    hs_done(r)?
+    TicketState {
+        suite, psk: psk_secret(d[at..at + n]), created, since,
+        name: std.slice.to_vec(d[name.at..name.end]), cert: std.slice.to_vec(d[cert.at..cert.end]), scheme,
+    }
+}
+
+/// The key a server settled on for one ClientHello.
+priv struct ServerPsk {
+    priv index: u16
+    priv early: std.bytes.Bytes
+    /// `None` for an external key.
+    priv ticket: Option<TicketState>
+    /// The verified leaf a resumed client had shown.
+    priv peer_cert: Option<Vec<u8>> = .None
+}
+
+/// What looking at a ClientHello's identities came to.
+priv enum PskChoice {
+    None
+    /// Whether the caller knows one of the identities is still to be asked.
+    Ask
+    Take { psk: ServerPsk }
+}
+
+/// What a flight needs to send a ticket once the client's Finished verified.
+priv struct TicketMint {
+    priv key: std.bytes.Bytes
+    priv lifetime: u32
+    /// The Master Secret, from which `srv_push_ticket` derives the resumption secret.
+    priv master: std.bytes.Bytes
+    /// The ticket's salt and age_add, from the handshake's seed.
+    priv random: [u8; 36]
+    priv now: i64
+    priv since: i64
+    priv name: Vec<u8>
+    priv cert: Vec<u8> = []
+    priv scheme: Option<SigScheme> = .None
+}
+
+priv fn TicketMint.zeroize(mut m: TicketMint) {
+    zeroize_buffer(mut m.key)
+    zeroize_buffer(mut m.master)
+}
+
+/// Judges what a ticket carries as of now: `None` when it does not hold for this ClientHello, and
+/// otherwise the client leaf it stands for, if the first handshake had one. Its path is verified
+/// again: it may have expired or been revoked since.
+priv fn srv_ticket_holds(state: TicketState, cfg: SharedServerConfig, policy: TicketPolicy, suite: CipherSuite, name: [u8], now: std.time.Timestamp) -> Option<Option<Vec<u8>>> {
+    let when = x509_seconds(now)
+    if state.suite.hash() != suite.hash() || state.name.view_of() != name { return .None }
+    if when < state.created || when - state.created > policy.lifetime.to_i64() { return .None }
+    if when < state.since || when - state.since > TICKET_MAX_LIFETIME.to_i64() { return .None }
+    if state.cert.is_empty() {
+        return if srv_client_auth_required(cfg.client_auth) { .None } else { .Some(.None) }
+    }
+    let msg = state.cert.view_of()
+    try {
+        let certs = hs_certificate_spans(msg, .Client)?
+        let _ = srv_verify_client(cfg.client_auth, msg, certs, now)?
+        .Some(.Some(std.slice.to_vec(span_bytes(msg, certs[0]))))
+    } catch { _ => .None }
+}
+
+/// Looks through a ClientHello's identities (§4.2.11), in the client's order: a ticket of this
+/// server first, then an external key. An identity whose binder is not as long as the suite's
+/// hash was made for another hash and is passed over.
+priv fn srv_choose_psk(cfg: SharedServerConfig, hello: ServerHello, msg: [u8], ch: ServerClientHello) -> PskChoice fails { RuleBroken } {
+    let .Some(offered) = ch.psk else { return .None }
+    let hash = ch.suite.hash()
+    let b = offered
+    let identities = hs_vec(mut b, msg, 2)?
+    let binders = hs_vec(mut b, msg, 2)?
+    let name: [u8] = match ch.sni { .Some(span) => msg[span.at..span.end], .None => "" }
+    let fits = false
+    let ids = identities
+    let bs = binders
+    for i in 0..PSK_MAX_TRIED {
+        let .Some(entry) = srv_next_psk(msg, mut ids, mut bs)? else { break }
+        if entry.2 != hash.len() { continue }
+        fits = true
+        if cfg.tickets is .Some(policy) && hello.now is .Some(now) {
+            // The entry begins with the identity's own length.
+            if move ticket_open(policy.key.view_of(), msg[entry.0 + 2..entry.1]) is .Some(state) {
+                if srv_ticket_holds(state, cfg, policy, ch.suite, name, now) is .Some(peer_cert) {
+                    let early = psk_early(hash, state.psk.view_of())
+                    zeroize_buffer(mut state.psk)
+                    return .Take { psk: ServerPsk { index: i.to_u16(), early, ticket: .Some(state), peer_cert } }
+                }
+                zeroize_buffer(mut state.psk)
+            }
+        }
+    }
+    if cfg.external_psk is .Off || !fits || hash != HashAlg.Sha256 { return .None }
+    match hello.psk {
+        .Unasked => .Ask
+        .Unknown => .None
+        .Key { index, early } => {
+            let ids = identities
+            let bs = binders
+            for i in 0..PSK_MAX_TRIED {
+                let .Some(entry) = srv_next_psk(msg, mut ids, mut bs)? else { break }
+                if i == index && entry.2 == hash.len() {
+                    return .Take { psk: ServerPsk { index: i.to_u16(), early: early.clone(), ticket: .None } }
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Verifies the binder of the chosen identity (§4.2.11.2): `transcript` has absorbed whatever
+/// came before this ClientHello.
+priv fn srv_check_binder(mut transcript: Sha2, msg: [u8], offered: HsReader, psk: ServerPsk) fails { RuleBroken } {
+    let n = transcript.alg().len()
+    let b = offered
+    let identities = hs_vec(mut b, msg, 2)?
+    let binders = hs_vec(mut b, msg, 2)?
+    for _ in 0..psk.index { let _ = hs_vec(mut binders, msg, 1)? }
+    let got = hs_vec(mut binders, msg, 1)?
+    transcript.update(msg[0..identities.end])
+    let digest: [u8; 64] = [0; 64]
+    transcript.finish_into(mut digest[0..n])
+    let want: [u8; 48] = [0; 48]
+    psk_binder(transcript.alg(), psk.early.view_of(), psk.ticket is .None, digest[0..n], mut want[0..n])
+    let ok = std.crypto.ct_eq(want[0..n], msg[got.at..got.end])
+    zeroize_bytes(mut want)
+    if !ok { fail RuleBroken { rule: .BadPskBinder } }
+}
+
+/// The identities a client offers that only the caller can judge, when the handshake stands at
+/// that question; `None` at any other time. `step` answers `NeedMore` at it and leaves the
+/// ClientHello in `rx`: look the identities up, call `psk_answer`, and step again with no new
+/// bytes. Comes up only with `ServerConfig.external_psk` on, and once per handshake.
+pub fn ServerHandshake.psk_wanted(hs: ServerHandshake) -> Option<Vec<Vec<u8>>> {
+    match hs.state {
+        .WaitClientHello { hello } => match hello.psk_asked {
+            .Some(asked) => .Some(asked.clone())
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+/// Answers `psk_wanted`: the position of a known identity and its key, or `None` when none is
+/// known. The key is not kept, only the Early Secret made from it. Does nothing when nothing was asked.
+pub fn ServerHandshake.psk_answer(move hs: ServerHandshake, known: Option<(u64, [u8])>) -> ServerHandshake {
+    let ServerHandshake { state } = hs
+    match state {
+        .WaitClientHello { hello } => {
+            if hello.psk_asked is .Some(_) {
+                hello.psk_asked = .None
+                hello.psk = match known {
+                    .Some((index, key)) if key.len > 0 => .Key { index, early: psk_early(HashAlg.Sha256, key) }
+                    _ => .Unknown
+                }
+            }
+            ServerHandshake { state: .WaitClientHello { hello } }
+        }
+        .WaitClientCertificate { flight } => ServerHandshake { state: .WaitClientCertificate { flight } }
+        .WaitClientCertificateVerify { flight, leaf } => ServerHandshake { state: .WaitClientCertificateVerify { flight, leaf } }
+        .WaitClientFinished { flight } => ServerHandshake { state: .WaitClientFinished { flight } }
+    }
+}
+
+/// The answer to `psk_wanted` as a waiting handshake keeps it.
+priv enum PskAnswer {
+    Unasked
+    Unknown
+    Key { index: u64, early: std.bytes.Bytes }
+}
+
+priv fn psk_wipe_answer(mut a: PskAnswer) {
+    if move std.mem.replace<PskAnswer>(mut a, .Unknown) is .Key { early, .. } { zeroize_buffer(mut early) }
+}
+
+priv fn psk_wipe_chosen(mut chosen: Option<ServerPsk>) {
+    if move std.mem.replace<Option<ServerPsk>>(mut chosen, .None) is .Some(psk) { zeroize_buffer(mut psk.early) }
+}
+
+priv fn psk_wipe_mint(mut mint: Option<TicketMint>) {
+    if move std.mem.replace<Option<TicketMint>>(mut mint, .None) is .Some(m) { m.zeroize() }
+}
+
+priv fn psk_wipe_offer(mut offer: Option<PskOffer>) {
+    if move std.mem.replace<Option<PskOffer>>(mut offer, .None) is .Some(o) { zeroize_buffer(mut o.early) }
+}
+
+priv fn psk_wipe_resume(mut resume: Option<PskResume>) {
+    if move std.mem.replace<Option<PskResume>>(mut resume, .None) is .Some(r) { zeroize_buffer(mut r.master) }
+}
+
+priv fn psk_wipe_ticket(mut ticket: Option<SessionTicket>) {
+    if move std.mem.replace<Option<SessionTicket>>(mut ticket, .None) is .Some(t) { t.zeroize() }
+}
+
+priv fn psk_wipe_external(mut psk: Option<ExternalPsk>) {
+    if move std.mem.replace<Option<ExternalPsk>>(mut psk, .None) is .Some(p) { p.zeroize() }
+}
+
+priv fn psk_wipe_policy(mut policy: Option<TicketPolicy>) {
+    if move std.mem.replace<Option<TicketPolicy>>(mut policy, .None) is .Some(p) { zeroize_buffer(mut p.key) }
+}
+
+/// Seals a NewSessionTicket (§4.6.1) as the first record under the server's application key.
+/// `transcript` runs through the client's Finished.
+priv fn srv_push_ticket(mut mint: TicketMint, suite: CipherSuite, transcript: Sha2, mut write: HalfConn, mut tx: std.bytes.Bytes) {
+    let hash = suite.hash()
+    let n = hash.len()
+    let digest: [u8; 64] = [0; 64]
+    transcript.finish_into(mut digest[0..n])
+    let resumption: [u8; 48] = [0; 48]
+    derive_secret(hash, mint.master.view_of(), "res master", digest[0..n], mut resumption[0..n])
+    // One ticket a connection, so one nonce.
+    let psk = psk_of_ticket(hash, resumption[0..n], [0u8])
+    zeroize_bytes(mut resumption)
+    let state = TicketState {
+        suite, psk, created: mint.now, since: mint.since,
+        name: std.mem.replace<Vec<u8>>(mut mint.name, []), cert: std.mem.replace<Vec<u8>>(mut mint.cert, []), scheme: mint.scheme,
+    }
+    let msg = std.bytes.Bytes.with_capacity(192 + state.name.len() + state.cert.len())
+    msg.push_byte(HS_NEW_SESSION_TICKET)
+    let body = hs_open_len(mut msg, 3)
+    msg.push_u32_be(mint.lifetime)
+    msg.push_bytes(mint.random[32..36])
+    msg.push_byte(1)
+    msg.push_byte(0)
+    let ticket = hs_open_len(mut msg, 2)
+    ticket_seal(mint.key.view_of(), array32(mint.random[0..32]), state, mut msg)
+    hs_close_len(mut msg, ticket, 2)
+    push_be16(mut msg, 0)
+    hs_close_len(mut msg, body, 3)
+    zeroize_buffer(mut state.psk)
+    mint.zeroize()
+    tx.reserve(sealed_len(msg.len()))
+    srv_seal_flight(mut write, msg.view_of(), mut tx)
+}

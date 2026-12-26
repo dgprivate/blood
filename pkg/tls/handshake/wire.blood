@@ -62,6 +62,8 @@ priv struct HsKeyed {
     priv suite: CipherSuite
     priv schedule: KeySchedule
     priv client_sign_seed: [u8; 32]
+    priv by_psk: bool
+    priv past: Option<PskPast>
 }
 
 /// What the record at the front of `rx` did while ServerHello was awaited.
@@ -97,7 +99,7 @@ priv enum HsRead {
 /// wipe the seed and fail before anything is written to `tx`.
 priv fn hs_start(move plan: HelloPlan, mut tx: std.bytes.Bytes) -> HelloSent fails { Error } {
     let group = client_groups(plan.cfg.groups)[0]
-    if !hs_cfg_valid(plan.cfg, group) {
+    if !hs_cfg_valid(plan.cfg, group, plan.offer) {
         hs_wipe_plan(mut plan)
         hs_end_plan(move plan)
         fail Error.Protocol { rule: Rule.IllegalParameter, at: Phase.ClientHello }
@@ -117,7 +119,7 @@ priv fn hello_state(move plan: HelloPlan, group: Group) -> HelloSent {
 /// Only a HelloRetryRequest may carry a `cookie` extension.
 @derive(Copy)
 priv enum HsHello {
-    ServerHello { suite: CipherSuite, key_share: Option<HsReader> }
+    ServerHello { suite: CipherSuite, key_share: Option<HsReader>, psk: Option<HsReader> }
     RetryRequest { suite: CipherSuite, key_share: Option<HsReader>, cookie: Option<HsReader> }
 }
 
@@ -141,7 +143,7 @@ priv fn hs_downgraded(src: [u8], at: u64) -> bool requires at + 32 <= src.len {
 /// Reads a ServerHello (§4.1.3) and makes the checks that do not depend on which of the two it
 /// is, in the order `TlsHandshake.step` gives them. The message must parse before anything in
 /// it is judged, and supported_versions is judged before anything else is.
-priv fn hs_read_hello(msg: [u8], session_id: [u8; 32]) -> HsHello fails { RuleBroken } {
+priv fn hs_read_hello(msg: [u8], session_id: [u8; 32], offered: bool = false) -> HsHello fails { RuleBroken } {
     let r: HsReader = hs_body(msg)
     let version: u16 = hs_u16(mut r, msg)?
     let random: u64 = hs_take(mut r, 32)?
@@ -156,6 +158,7 @@ priv fn hs_read_hello(msg: [u8], session_id: [u8; 32]) -> HsHello fails { RuleBr
     let versions: Option<HsReader> = .None
     let key_share: Option<HsReader> = .None
     let cookie: Option<HsReader> = .None
+    let psk: Option<HsReader> = .None
     // What the first extension that may not be here breaks, in the order sent.
     let fault: Option<Rule> = .None
     while exts.at < exts.end {
@@ -167,7 +170,7 @@ priv fn hs_read_hello(msg: [u8], session_id: [u8; 32]) -> HsHello fails { RuleBr
             .Some(HsExt.Cookie) => {
                 if retry { hs_keep(mut cookie, body) } else { Option.Some(Rule.UnsupportedExtension) }
             }
-            .Some(HsExt.PreSharedKey) => Option.Some(Rule.UnsupportedPsk)
+            .Some(HsExt.PreSharedKey) => if offered && !retry { hs_keep(mut psk, body) } else { Option.Some(Rule.UnsupportedPsk) }
             .Some(HsExt.EarlyData) => Option.Some(Rule.UnsupportedPsk)
             .Some(_) => Option.Some(Rule.UnsupportedExtension)
             .None => Option.Some(Rule.UnsupportedExtension)
@@ -191,7 +194,7 @@ priv fn hs_read_hello(msg: [u8], session_id: [u8; 32]) -> HsHello fails { RuleBr
     if retry {
         HsHello.RetryRequest { suite, key_share, cookie }
     } else {
-        HsHello.ServerHello { suite, key_share }
+        HsHello.ServerHello { suite, key_share, psk }
     }
 }
 
@@ -244,6 +247,8 @@ priv fn hs_retry(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRead
     let room: u64 = st.group.share_len() + hs_hello_room(st.transcript.view_of())?
     if group.share_len() + cookie_ext_len > room { fail RuleBroken { rule: Rule.IllegalParameter } }
     hs_retry_prefix(suite.hash(), mut st.transcript, msg)
+    // A key of another hash can no longer be chosen (§4.1.4).
+    if st.plan.offer is .Some(offer) && offer.hash != suite.hash() { psk_wipe_offer(mut st.plan.offer) }
     let ch2_mark: u64 = st.transcript.len()
     st.group = group
     client_hello(mut st, msg[cookie.at..cookie.end])
@@ -257,7 +262,7 @@ priv fn hs_retry(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRead
 
 /// Accepts a ServerHello that is not a retry (§4.1.3): its share gives the (EC)DHE secret, and
 /// the key schedule enters the Handshake Secret.
-priv fn hs_accept(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsReader>, msg: [u8], trailing: bool) -> HsKeyed fails { RuleBroken } {
+priv fn hs_accept(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsReader>, psk: Option<HsReader>, msg: [u8], trailing: bool) -> HsKeyed fails { RuleBroken } {
     let body: HsReader = key_share ?? fail RuleBroken { rule: Rule.MissingExtension }
     // KeyShareEntry: the group, then its key_exchange led by a 16-bit length (§4.2.8).
     let entry: HsReader = body
@@ -266,6 +271,12 @@ priv fn hs_accept(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRea
     hs_done(entry)?
     if code != st.group.code() { fail RuleBroken { rule: Rule.IllegalParameter } }
     if st.retry is .Some(chosen) && chosen != suite { fail RuleBroken { rule: Rule.IllegalParameter } }
+    // selected_identity (§4.2.11): the one key that was offered, under a suite of its hash.
+    if psk is .Some(selected) {
+        if hs_left(selected) != 2 { fail RuleBroken { rule: Rule.Decode } }
+        let hash_fits = st.plan.offer is .Some(offer) && offer.hash == suite.hash()
+        if be16(msg, selected.at) != 0 || !hash_fits { fail RuleBroken { rule: Rule.IllegalParameter } }
+    }
     // The keys change after ServerHello, so nothing may follow it in its record (§5.1).
     if trailing { fail RuleBroken { rule: Rule.KeyBoundary } }
     let scalar: [u8; 48] = [0; 48]
@@ -288,11 +299,19 @@ priv fn hs_accept(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRea
     // The seed's last use: every private key and random byte of this handshake came from it.
     zeroize_bytes(mut st.plan.seed)
     st.transcript.push_bytes(msg)
-    let schedule = KeySchedule.early(suite.hash())
+    let by_psk = psk is .Some(_)
+    let schedule = match st.plan.offer {
+        .Some(offer) if by_psk => hs_early_with(suite.hash(), offer.early.view_of())
+        _ => KeySchedule.early(suite.hash())
+    }
     hs_enter_handshake_bytes(mut schedule, shared.bytes[0..shared_len])
     shared.zeroize()
     shared.wipe()
-    HsKeyed { suite, schedule, client_sign_seed }
+    let past: Option<PskPast> = match st.plan.offer {
+        .Some(offer) if by_psk => offer.past.clone()
+        _ => .None
+    }
+    HsKeyed { suite, schedule, client_sign_seed, by_psk, past }
 }
 
 /// Reads the 32-byte legacy_session_id already written into `st.transcript` on the initial
@@ -309,13 +328,13 @@ priv fn hs_expected_session_id(st: HelloSent) -> [u8; 32] {
 }
 
 priv fn hs_hello_dispatch(mut st: HelloSent, msg: [u8], trailing: bool, mut tx: std.bytes.Bytes) -> Option<HsKeyed> fails { RuleBroken } {
-    match hs_read_hello(msg, hs_expected_session_id(st))? {
+    match hs_read_hello(msg, hs_expected_session_id(st), st.plan.offer is .Some(_))? {
         HsHello.RetryRequest { suite, key_share, cookie } => {
             hs_retry(mut st, suite, key_share, cookie, msg, trailing, mut tx)?
             Option<HsKeyed>.None
         }
-        HsHello.ServerHello { suite, key_share } => {
-            Option.Some { value: hs_accept(mut st, suite, key_share, msg, trailing)? }
+        HsHello.ServerHello { suite, key_share, psk } => {
+            Option.Some { value: hs_accept(mut st, suite, key_share, psk, msg, trailing)? }
         }
     }
 }
@@ -403,7 +422,7 @@ priv fn hs_flight(move st: HelloSent, move keyed: HsKeyed) -> Flight {
     let HelloSent { plan, group, transcript: sent, ccs_sent, .. } = st
     defer sent.zeroize()
     let HelloPlan { cfg, now, .. } = plan
-    let HsKeyed { suite, schedule, client_sign_seed } = keyed
+    let HsKeyed { suite, schedule, client_sign_seed, by_psk, past } = keyed
     let hash: HashAlg = suite.hash()
     let transcript = Sha2.new(hash)
     transcript.update(sent.view_of())
@@ -414,7 +433,7 @@ priv fn hs_flight(move st: HelloSent, move keyed: HsKeyed) -> Flight {
     let write = HalfConn.from_secret(suite, client_secret[0..hash.len()])
     let fl = Flight {
         cfg, now, suite, group, transcript, schedule, client_secret, server_secret, read, write,
-        inbox: std.bytes.Bytes.new(), alpn: .None, cert_request: .None, client_sign_seed, ccs_sent, idle: 0,
+        inbox: std.bytes.Bytes.new(), alpn: .None, cert_request: .None, client_sign_seed, by_psk, past, ccs_sent, idle: 0,
     }
     zeroize_bytes(mut client_sign_seed)
     zeroize_bytes(mut client_secret)
@@ -675,7 +694,7 @@ priv fn hs_on_finished(mut fl: Flight, leaf: Leaf, msg: [u8]) -> PeerInfo fails 
 
 priv fn hs_on_finished_inner(mut fl: Flight, leaf: Leaf, msg: [u8], trailing: bool) -> PeerInfo fails { RuleBroken } {
     // A leaf no CertificateVerify was checked under never proved its key (§4.4.3).
-    let scheme: SigScheme = leaf.scheme ?? fail RuleBroken { rule: .UnexpectedMessage }
+    if leaf.scheme is .None && !fl.by_psk { fail RuleBroken { rule: .UnexpectedMessage } }
     hs_check_finished(fl.transcript, fl.server_secret, msg)?
     if trailing { fail RuleBroken { rule: Rule.KeyBoundary } }
     fl.transcript.update(msg)
@@ -684,7 +703,8 @@ priv fn hs_on_finished_inner(mut fl: Flight, leaf: Leaf, msg: [u8], trailing: bo
         .None => Option.None
     }
     fl.alpn = Option.None
-    PeerInfo { suite: fl.suite, group: fl.group, scheme, alpn, chain_len: leaf.chain_len, not_after: leaf.not_after }
+    let auth: PeerAuth = if !fl.by_psk { .Certificate } else if fl.past is .Some(_) { .Resumed } else { .ExternalPsk }
+    PeerInfo { suite: fl.suite, group: fl.group, scheme: leaf.scheme, alpn, chain_len: leaf.chain_len, not_after: leaf.not_after, auth }
 }
 
 /// Takes one whole message of the server's flight and moves `wait` on: the one place the
@@ -694,7 +714,14 @@ priv fn hs_flight_message(mut fl: Flight, mut wait: HsWait, msg: [u8], trailing:
     match wait {
         HsWait.EncryptedExtensions => {
             hs_on_encrypted_extensions(mut fl, msg)?
-            wait = HsWait.Certificate
+            wait = if !fl.by_psk { HsWait.Certificate } else {
+                // The key stands in for Certificate and CertificateVerify (§2.2).
+                let (scheme, chain_len, not_after): (Option<SigScheme>, u8, i64) = match fl.past {
+                    .Some(past) => (.Some(past.scheme), past.chain_len, past.not_after)
+                    .None => (.None, 0, 0)
+                }
+                HsWait.Finished { leaf: Leaf { key_buf: [], key: PublicKey.Ed25519 { key: std.bytes.Span { off: 0, len: 0 } }, not_after, chain_len, scheme } }
+            }
             Option<PeerInfo>.None
         }
         HsWait.Certificate => {
@@ -857,7 +884,7 @@ priv fn hs_post_handshake_slice(mut t: TrafficState, bytes: [u8], mut tx: std.by
         let start = at
         at += total
         if ty == HS_NEW_SESSION_TICKET {
-            hs_read_ticket(bytes[start..at])?
+            hs_read_ticket(mut t, bytes[start..at])?
         } else {
             if at != end { fail RuleBroken { rule: .KeyBoundary } }
             let request = bytes[start + 4]

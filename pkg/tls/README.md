@@ -59,8 +59,23 @@ missing one refuses unless `missing: .Allow`. Delta, partitioned (issuingDistrib
 indirect lists are refused when loaded, and one bad list refuses the whole PEM text. Nothing is
 fetched: build a new store before `CrlStore.next_update`. A pinned leaf is not checked.
 
-TLS 1.3 only; NewSessionTicket is parsed and discarded. No resumption, 0-RTT, OCSP,
-`certificate_authorities`, or post-handshake client authentication.
+Resumption is off until asked for. A server with `ServerConfig.tickets` seals its state into the
+ticket under a key you supply and rotate, and keeps nothing itself; a client with
+`ClientConfig.resumption` gets the ticket from `Session.take_ticket` and spends it with
+`Client.resume`. Every resumption makes a new X25519/P-256 exchange (`psk_dhe_ke` only), checks the
+client's certificate path, revocation included, against the roots as they are now, and ends seven
+days after certificates were last exchanged. `PeerInfo.auth` and `ServerPeer.auth` say how the peer
+was authenticated. An offer that does not hold falls back to a full handshake.
+
+Keys agreed outside TLS work the same way: `ClientConfig.external_psk`, and on the server
+`ServerConfig.external_psk` with `ServerHandshake.psk_wanted` and `psk_answer`, through which the
+caller looks identities up. They need 128 bits of entropy, not a password (RFC 9257 §4), and one
+key must not serve the same party both as client and as server (§4.1). They run with SHA-256
+suites. An unknown identity and a wrong key get the same alert from a server that requires a key.
+`tls.io` and `http` do not look identities up yet.
+
+TLS 1.3 only. No 0-RTT, `psk_ke`, OCSP, `certificate_authorities`, or post-handshake client
+authentication.
 
 ## Using it
 

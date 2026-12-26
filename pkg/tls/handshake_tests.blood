@@ -273,7 +273,7 @@ test "a recorded exchange with OpenSSL: AES-128-GCM, X25519, ECDSA P-256 and ALP
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_RSA], ["h2", "http/1.1"]), hex32(HS_A_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.Established { session, peer } => {
-            assert peer == PeerInfo { suite: CipherSuite.Aes128GcmSha256, group: Group.X25519, scheme: SigScheme.EcdsaP256Sha256, alpn: Option.Some { value: "h2" }, chain_len: 2, not_after: 2051222400 }
+            assert peer == PeerInfo { suite: CipherSuite.Aes128GcmSha256, group: Group.X25519, scheme: .Some(SigScheme.EcdsaP256Sha256), alpn: Option.Some { value: "h2" }, chain_len: 2, not_after: 2051222400 }
             assert rx.len() == 0
             assert holds_hex(tx, HS_A_CLIENT_HANDSHAKE)
             // Two NewSessionTickets arrive together and are dropped: nothing is resumed.
@@ -303,7 +303,7 @@ test "a recorded exchange with OpenSSL: ChaCha20-Poly1305, X25519 and RSA-PSS" {
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_RSA], []), hex32(HS_B_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.Established { session, peer } => {
-            assert peer == PeerInfo { suite: CipherSuite.ChaCha20Poly1305Sha256, group: Group.X25519, scheme: SigScheme.RsaPssRsaeSha256, alpn: Option.None, chain_len: 2, not_after: 2051222400 }
+            assert peer == PeerInfo { suite: CipherSuite.ChaCha20Poly1305Sha256, group: Group.X25519, scheme: .Some(SigScheme.RsaPssRsaeSha256), alpn: Option.None, chain_len: 2, not_after: 2051222400 }
             assert rx.len() == 0
             assert holds_hex(tx, HS_B_CLIENT_HANDSHAKE)
             // Two NewSessionTickets arrive together and are dropped: nothing is resumed.
@@ -333,7 +333,7 @@ test "a recorded exchange with OpenSSL: AES-256-GCM, X25519 and ECDSA P-384" {
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_EC], []), hex32(HS_C_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.Established { session, peer } => {
-            assert peer == PeerInfo { suite: CipherSuite.Aes256GcmSha384, group: Group.X25519, scheme: SigScheme.EcdsaP384Sha384, alpn: Option.None, chain_len: 1, not_after: 2051222400 }
+            assert peer == PeerInfo { suite: CipherSuite.Aes256GcmSha384, group: Group.X25519, scheme: .Some(SigScheme.EcdsaP384Sha384), alpn: Option.None, chain_len: 1, not_after: 2051222400 }
             assert rx.len() == 0
             assert holds_hex(tx, HS_C_CLIENT_HANDSHAKE)
             // Two NewSessionTickets arrive together and are dropped: nothing is resumed.
@@ -408,7 +408,7 @@ test "a recorded exchange with OpenSSL: a HelloRetryRequest to P-256, ChaCha20-P
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_ED], []), hex32(HS_D_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.Established { session, peer } => {
-            assert peer == PeerInfo { suite: CipherSuite.ChaCha20Poly1305Sha256, group: Group.Secp256r1, scheme: SigScheme.Ed25519, alpn: Option.None, chain_len: 1, not_after: 2051222400 }
+            assert peer == PeerInfo { suite: CipherSuite.ChaCha20Poly1305Sha256, group: Group.Secp256r1, scheme: .Some(SigScheme.Ed25519), alpn: Option.None, chain_len: 1, not_after: 2051222400 }
             assert rx.len() == 0
             assert holds_hex(tx, HS_D_CLIENT_HANDSHAKE)
             // Two NewSessionTickets arrive together and are dropped: nothing is resumed.
@@ -438,7 +438,7 @@ test "a recorded exchange with OpenSSL: a client certificate asked for and decli
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_RSA], []), hex32(HS_E_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.Established { session, peer } => {
-            assert peer == PeerInfo { suite: CipherSuite.Aes128GcmSha256, group: Group.X25519, scheme: SigScheme.EcdsaP256Sha256, alpn: Option.None, chain_len: 2, not_after: 2051222400 }
+            assert peer == PeerInfo { suite: CipherSuite.Aes128GcmSha256, group: Group.X25519, scheme: .Some(SigScheme.EcdsaP256Sha256), alpn: Option.None, chain_len: 2, not_after: 2051222400 }
             assert rx.len() == 0
             assert holds_hex(tx, HS_E_CLIENT_HANDSHAKE)
             // Two NewSessionTickets arrive together and are dropped: nothing is resumed.

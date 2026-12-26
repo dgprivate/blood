@@ -14,6 +14,8 @@ priv struct HelloPlan {
     /// HKDF input for the random, session id and ephemeral scalars.
     priv seed: [u8; 32]
     priv now: std.time.Timestamp
+    /// The pre-shared key the hello offers (§4.2.11).
+    priv offer: Option<PskOffer> = .None
 }
 
 /// A ClientHello that is out and unanswered.
@@ -64,6 +66,9 @@ priv struct Flight {
     priv cert_request: Option<CertificateRequest>
     /// Dedicated client-only seed for CertificateVerify signing, derived from the plan seed.
     priv client_sign_seed: [u8; 32] = [0; 32]
+    /// Set once the server took the key offered: no certificate follows (§4.4.2).
+    priv by_psk: bool = false
+    priv past: Option<PskPast> = .None
     priv ccs_sent: bool
     priv idle: u8
 }
@@ -119,6 +124,9 @@ priv struct TrafficState {
     /// key reached `KEY_UPDATE_AFTER` (§5.5). Cleared only when the peer's `KeyUpdate` ratchets
     /// `read` to the next key epoch, so the request is sent at most once per read key.
     priv read_key_update_requested: bool = false
+    /// On a client that resumes: what its tickets are made of, and the last one that came.
+    priv resume: Option<PskResume> = .None
+    priv ticket: Option<SessionTicket> = .None
     priv idle: u8
 }
 
@@ -145,6 +153,8 @@ priv const HS_MESSAGE_HASH: u8 = 254
 /// legacy_version of both hellos, and legacy_record_version of every record but the first
 /// ClientHello's (§4.1.2, §5.1).
 priv const HS_LEGACY_VERSION: u16 = 0x0303
+/// PskKeyExchangeMode psk_dhe_ke (§4.2.9): a pre-shared key together with (EC)DHE.
+priv const PSK_DHE_KE: u8 = 1
 /// legacy_record_version of the first ClientHello's record, which is what middleboxes expect (§5.1).
 priv const HS_FIRST_RECORD_VERSION: u16 = 0x0301
 /// TLS 1.3, as supported_versions spells it (§4.2.1).
@@ -447,6 +457,8 @@ priv fn hs_shared_into(
 ///     application_layer_protocol_negotiation (16), only when `cfg.alpn` is not empty:
 ///       uint16 list length, then each name led by its one-byte length (RFC 7301 §3.1)
 ///     cookie (44), only when `cookie` is not empty: uint16 length, `cookie` (§4.2.2)
+///     psk_key_exchange_modes (45), only to resume or offer a key: 01 01 (`psk_dhe_ke`)
+///     pre_shared_key (41), only with a key to offer: one identity and its binder (§4.2.11)
 priv fn client_hello(mut st: HelloSent, cookie: [u8]) {
     st.transcript.push_byte(HS_CLIENT_HELLO)
     let body: u64 = hs_open_len(mut st.transcript, 3)
@@ -465,6 +477,7 @@ priv fn client_hello(mut st: HelloSent, cookie: [u8]) {
     hs_push_extensions(st.plan, st.group, cookie, mut st.transcript)
     hs_close_len(mut st.transcript, exts, 2)
     hs_close_len(mut st.transcript, body, 3)
+    if st.plan.offer is .Some(offer) { hs_bind(offer, mut st.transcript) }
 }
 
 /// Appends the extensions of a ClientHello in the order `client_hello` gives, each as its type, a
@@ -536,12 +549,19 @@ priv fn hs_push_extensions(plan: HelloPlan, group: Group, cookie: [u8], mut out:
         hs_close_len(mut out, held, 2)
         hs_close_len(mut out, ext, 2)
     }
+    if plan.cfg.resumption || plan.offer is .Some(_) {
+        let ext: u64 = hs_open_ext(mut out, HsExt.PskModes)
+        out.push_byte(1)
+        out.push_byte(PSK_DHE_KE)
+        hs_close_len(mut out, ext, 2)
+    }
+    if plan.offer is .Some(offer) { hs_push_psk(offer, mut out) }
 }
 
 /// Whether `cfg` yields a valid ClientHello for `group`: a `ServerName.Dns` is a non-empty DNS
 /// host of at most 253 bytes with no trailing dot (RFC 6066 §3, not an IP literal), every ALPN
 /// protocol is 1..=255 bytes (RFC 7301 §3.1), and the total extensions fit in 16 bits (§4.1.2).
-priv fn hs_cfg_valid(cfg: ClientHandshakeConfig, group: Group) -> bool {
+priv fn hs_cfg_valid(cfg: ClientHandshakeConfig, group: Group, offer: Option<PskOffer>) -> bool {
     let sni_ext: u64 = match cfg.server_name {
         ServerName.Dns { name } => {
             let raw: [u8] = name
@@ -574,7 +594,8 @@ priv fn hs_cfg_valid(cfg: ClientHandshakeConfig, group: Group) -> bool {
     let cert_only_bytes: u64 = 2 * SIG_CERT_ONLY.len
     if scheme_count > (0xfff9 - cert_only_bytes) / 2 { return false }
     let fixed: u64 = 7 + (6 + 2 * group_count) + (6 + 2 * (scheme_count + SIG_CERT_ONLY.len)) + (10 + group.share_len())
-    sni_ext + fixed + alpn_ext <= 0xffff
+    let psk_exts: u64 = match offer { .Some(o) => 6 + psk_ext_len(o), .None => if cfg.resumption { 6 } else { 0 } }
+    sni_ext + fixed + alpn_ext + psk_exts <= 0xffff
 }
 
 /// Precomputed RFC 8446 §7.1 non-PSK `KeySchedule` constants (Early Secret,
@@ -608,7 +629,7 @@ priv const KS_EMPTY_HASH_SHA384: [u8; 48] = [
     0x27, 0x4e, 0xde, 0xbf, 0xe7, 0x6f, 0x65, 0xfb, 0xd5, 0x1a, 0xd2, 0xf1, 0x48, 0x98, 0xb9, 0x5b,
 ]
 
-/// The key schedule of RFC 8446 §7.1 without a PSK: one secret, moving from Early to Handshake
+/// The key schedule of RFC 8446 §7.1: one secret, moving from Early to Handshake
 /// to Master, in the first `hash.len()` bytes (`Sha256` or `Sha384`).
 pub struct KeySchedule { priv guard: WipeGuard, priv hash: HashAlg, priv secret: [u8; 48], priv is_early: bool }
 
@@ -640,7 +661,14 @@ priv fn hs_extract(hash: HashAlg, salt: [u8], ikm: [u8], mut slot: [u8]) require
     hkdf_extract(hash, salt, ikm, mut slot[0..hash.len()])
 }
 
-/// Early Secret = HKDF-Extract(salt 0, IKM `hash.len()` zero bytes): no PSK is ever offered.
+/// The Early Secret of a pre-shared key, which `psk_early` made.
+priv fn hs_early_with(hash: HashAlg, early: [u8]) -> KeySchedule requires hash.len() <= 48 && early.len == hash.len() {
+    let ks = KeySchedule { guard: WipeGuard.new(), hash, secret: [0; 48], is_early: false }
+    let _ = std.slice.copy_bytes(mut ks.secret[0..early.len], early)
+    ks
+}
+
+/// Early Secret = HKDF-Extract(salt 0, IKM `hash.len()` zero bytes), without a PSK.
 pub fn KeySchedule.early(hash: HashAlg) -> KeySchedule requires hash.len() <= 48 {
     let secret: [u8; 48] = match hash {
         HashAlg.Sha256 => KS_EARLY_SHA256
@@ -820,10 +848,10 @@ priv fn hs_close_guard(move g: SessionGuard) { let SessionGuard { live } = g }
 priv fn hs_established(move state: TrafficState) -> Session { Session { guard: SessionGuard.open(), state } }
 
 priv fn hs_config(move cfg: ClientConfig) -> ClientHandshakeConfig {
-    let ClientConfig { server_name, roots, alpn, sig_schemes, groups, client_identity } = cfg
+    let ClientConfig { server_name, roots, alpn, sig_schemes, groups, client_identity, resumption, external_psk } = cfg
     ClientHandshakeConfig {
         server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes, groups,
-        client_identity,
+        client_identity, resumption, external_psk,
     }
 }
 
@@ -835,10 +863,13 @@ priv fn hs_share_config(cfg: ClientHandshakeConfig) -> ClientHandshakeConfig {
         sig_schemes: cfg.sig_schemes.clone(),
         groups: cfg.groups.clone(),
         client_identity: match cfg.client_identity { .Some(identity) => .Some(identity.share()), .None => .None },
+        resumption: cfg.resumption,
+        external_psk: match cfg.external_psk { .Some(psk) => .Some(ExternalPsk { identity: psk.identity.clone(), early: psk.early.clone() }), .None => .None },
     }
 }
 
 priv fn hs_release_config(move cfg: ClientHandshakeConfig) {
+    psk_wipe_external(mut cfg.external_psk)
     let ClientHandshakeConfig { roots, client_identity, .. } = cfg
     std.sync.Shared.release<TrustStore>(move roots)
     if move client_identity is .Some(identity) { identity.wipe() }
@@ -846,12 +877,17 @@ priv fn hs_release_config(move cfg: ClientHandshakeConfig) {
 
 /// A client handshake for an owned per-handshake config, with nothing sent yet: the first `step`
 /// writes ClientHello. `seed` is 32 fresh random bytes and `now` the certificate validation time.
-priv fn hs_with_config(move cfg: ClientHandshakeConfig, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
-    TlsHandshake { state: HandshakeState.Start { plan: HelloPlan { cfg, seed, now } } }
+priv fn hs_with_config(move cfg: ClientHandshakeConfig, seed: [u8; 32], now: std.time.Timestamp, ticket: Option<SessionTicket> = .None) -> TlsHandshake {
+    // An external key is the peer's agreed proof, so it goes before a ticket.
+    let offer: Option<PskOffer> = if cfg.external_psk is .Some(psk) {
+        .Some(PskOffer { identity: psk.identity.clone(), age: 0, hash: HashAlg.Sha256, early: psk.early.clone(), past: .None })
+    } else if ticket is .Some(held) { hs_ticket_offer(cfg, held, now) } else { .None }
+    TlsHandshake { state: HandshakeState.Start { plan: HelloPlan { cfg, seed, now, offer } } }
 }
 
 /// Releases a configuration without starting a handshake, including its client identity.
 pub fn ClientConfig.wipe(move config: ClientConfig) {
+    psk_wipe_external(mut config.external_psk)
     let ClientConfig { client_identity, .. } = config
     if move client_identity is .Some(identity) { identity.wipe() }
 }
@@ -879,6 +915,16 @@ pub fn Client.from_config(move config: ClientConfig) -> Client {
 /// handshakes and must eventually be closed, independently of the handshakes it started.
 pub fn Client.handshake(c: Client, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
     hs_with_config(hs_share_config(c.cfg), seed, now)
+}
+
+/// Like `handshake`, and offers to resume the session `ticket` came from, which skips the
+/// certificates and signatures (§2.2). A ticket that no longer holds is left out, and a server
+/// that does not take it goes on with a full handshake: `PeerInfo.auth` tells. The ticket is spent.
+pub fn Client.resume(c: Client, move ticket: SessionTicket, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
+    let held: Option<SessionTicket> = .Some(ticket)
+    let hs = hs_with_config(hs_share_config(c.cfg), seed, now, held)
+    psk_wipe_ticket(mut held)
+    hs
 }
 
 /// Releases this client's reference to its trust store. In-flight handshakes retain their own.

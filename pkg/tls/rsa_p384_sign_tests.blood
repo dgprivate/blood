@@ -1138,7 +1138,7 @@ priv fn rsrp_exchange(chain_pem: str, key_pem: str, root_pem: str, want: SigSche
     }
     let client: Session = match cp1 {
         Progress.Established { session, peer } => {
-            assert peer.scheme == want
+            assert peer.scheme == .Some(want)
             session
         }
         Progress.NeedMore { hs } => {

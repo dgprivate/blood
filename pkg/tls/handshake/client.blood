@@ -149,6 +149,7 @@ priv fn hs_establish(mut flight: Flight, move peer: PeerInfo, mut tx: std.bytes.
         defer zeroize_bytes(mut msg)
         let len = hs_finished(flight.transcript, flight.client_secret, mut msg)
         plain.push_bytes(msg[0..len])
+        flight.transcript.update(msg[0..len])
         parts.push(plain.len())
         if !flight.ccs_sent { push_dummy_ccs(mut tx) }
         let start: u64 = 0
@@ -162,15 +163,42 @@ priv fn hs_establish(mut flight: Flight, move peer: PeerInfo, mut tx: std.bytes.
         let len = hs_finished(flight.transcript, flight.client_secret, mut msg)
         if !flight.ccs_sent { push_dummy_ccs(mut tx) }
         srv_seal_flight(mut flight.write, msg[0..len], mut tx)
+        flight.transcript.update(msg[0..len])
     }
+    let resume: Option<PskResume> = hs_resume(flight, peer)
     let read = HalfConn.from_secret(flight.suite, read_secret[0..n])
     let write = HalfConn.from_secret(flight.suite, write_secret[0..n])
     let state = TrafficState {
         suite: flight.suite, role: .Client, read, write, read_secret, write_secret,
-        inbox: std.bytes.Bytes.new(), peer_closed: false, peer_cert: .None, idle: 0,
+        inbox: std.bytes.Bytes.new(), peer_closed: false, peer_cert: .None, idle: 0, resume,
     }
     hs_wipe_flight(mut flight)
     Progress.Established { session: hs_established(move state), peer }
+}
+
+/// What a client needs to use the tickets of the session it just made (§7.1): the resumption
+/// secret over the whole handshake, `flight`'s transcript now ending in the client's Finished.
+priv fn hs_resume(flight: Flight, peer: PeerInfo) -> Option<PskResume> {
+    if !flight.cfg.resumption { return .None }
+    let past: PskPast = match flight.past {
+        .Some(past) => past.clone()
+        .None => PskPast {
+            name: flight.cfg.server_name.clone(),
+            roots: std.sync.Shared.with<TrustStore, [u8; 32]>(flight.cfg.roots, { roots => roots.fingerprint() }),
+            identity: hs_identity_digest(flight.cfg),
+            // A session made with an external key has no certificate to go back to.
+            scheme: peer.scheme ?? return .None,
+            chain_len: peer.chain_len, not_after: peer.not_after, since: x509_seconds(flight.now),
+        }
+    }
+    let n = flight.suite.hash().len()
+    let digest: [u8; 64] = [0; 64]
+    flight.transcript.finish_into(mut digest[0..n])
+    let master: [u8; 48] = [0; 48]
+    flight.schedule.derive("res master", digest[0..n], mut master[0..n])
+    let resume = PskResume { master: psk_secret(master[0..n]), past }
+    zeroize_bytes(mut master)
+    .Some(resume)
 }
 
 /// Sends compatibility CCS before an encrypted alert whenever the second flight has not sent it.
@@ -451,7 +479,10 @@ priv fn hs_disarm_traffic(move t: TrafficState) {
 }
 
 /// Overwrites the seed every private key and random byte of a handshake comes from.
-priv fn hs_wipe_plan(mut p: HelloPlan) { zeroize_bytes(mut p.seed) }
+priv fn hs_wipe_plan(mut p: HelloPlan) {
+    zeroize_bytes(mut p.seed)
+    psk_wipe_offer(mut p.offer)
+}
 
 /// Overwrites what a ClientHello that is out holds of a secret: its plan's seed. The transcript
 /// and the inbox hold what went over the wire in the clear.
@@ -483,6 +514,8 @@ priv fn hs_kill(mut t: TrafficState) {
     zeroize_bytes(mut t.write_secret)
     zeroize_buffer(mut t.inbox)
     t.key_update_tail = .None
+    psk_wipe_resume(mut t.resume)
+    psk_wipe_ticket(mut t.ticket)
 }
 
 /// Whether `hs_kill` ended this session.
@@ -567,17 +600,30 @@ pub fn Session.update_keys(mut s: Session, request: UpdateRequest, mut tx: std.b
     .Ok(())
 }
 
-/// NewSessionTicket (§4.6.1). Parse but never cache it. The only recognized ticket extension
-/// is early_data, a uint32 here rather than the empty client/server indication (§4.2.10).
-priv fn hs_read_ticket(msg: [u8]) fails { RuleBroken } {
+/// NewSessionTicket (§4.6.1), kept in place of an earlier one when the client resumes. The only
+/// recognized ticket extension is early_data, a uint32 here rather than the empty client/server
+/// indication (§4.2.10).
+priv fn hs_read_ticket(mut t: TrafficState, msg: [u8]) fails { RuleBroken } {
     let r = hs_body(msg)
-    let _times = hs_take(mut r, 8)?
-    let _nonce = hs_vec(mut r, msg, 1)?
+    let times = hs_take(mut r, 8)?
+    let nonce = hs_vec(mut r, msg, 1)?
     let ticket = hs_vec(mut r, msg, 2)?
     if hs_left(ticket) == 0 { fail RuleBroken { rule: .Decode } }
     let exts = hs_vec(mut r, msg, 2)?
     hs_done(r)?
     hs_check_ticket_extensions(msg, exts)?
+    let .Some(resume) = t.resume else { return }
+    // Lifetime 0 says not to keep it, and none is kept past seven days, whatever the server says.
+    let lifetime = std.num.min<u32>(be32(msg, times), TICKET_MAX_LIFETIME)
+    if lifetime == 0 || hs_left(ticket) > TICKET_MAX_KEPT { return }
+    let hash = t.suite.hash()
+    let psk = psk_of_ticket(hash, resume.master.view_of(), msg[nonce.at..nonce.end])
+    let past = resume.past.clone()
+    psk_wipe_ticket(mut t.ticket)
+    t.ticket = .Some(SessionTicket {
+        ticket: std.slice.to_vec(msg[ticket.at..ticket.end]), psk, suite: t.suite, age_add: be32(msg, times + 4), lifetime,
+        received: std.time.Timestamp { ns: 0 }, past,
+    })
 }
 
 /// Drains complete post-handshake messages already buffered in `t.inbox`, swapping `t.inbox` out

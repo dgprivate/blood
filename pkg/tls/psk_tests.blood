@@ -1,0 +1,736 @@
+/// Pre-shared keys and resumption (RFC 8446 §2.2, §4.2.11, §4.6.1), whole handshakes in process.
+namespace tls
+
+/// RFC 8448 §3 and §4: the resumption secret and its ticket's nonce, then the ClientHello that
+/// resumes, up to its binders, and the binder.
+priv const PSKT_RES_MASTER: str = "7df235f2031d2a051287d02b0241b0bfdaf86cc856231f2d5aba46c434ec196c"
+priv const PSKT_PSK: str = "4ecd0eb6ec3b4d87f5d6028f922ca4c5851a277fd41311c9e62d2c9492e1c4f3"
+priv const PSKT_EARLY: str = "9b2188e9b2fc6d64d71dc329900e20bb41915000f678aa839cbb797cb7d8332c"
+priv const PSKT_PREFIX: str = "010001fc03031bc3ceb6bbe39cff938355b5a50adb6db21b7a6af649d7b4bc419d7876487d95000006130113031302010001cd0000000b0009000006736572766572ff01000100000a00140012001d00170018001901000101010201030104003300260024001d0020e4ffb68ac05f8d96c99da26698346c6be16482badddafe051a66b4f18d668f0b002a0000002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c0002400100150057000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002900dd00b800b22c035d829359ee5ff7af4ec900000000262a6494dc486d2c8a34cb33fa90bf1b0070ad3c498883c9367c09a2be785abc55cd226097a3a982117283f82a03a143efd3ff5dd36d64e861be7fd61d2827db279cce145077d454a3664d4e6da4d29ee03725a6a4dafcd0fc67d2aea70529513e3da2677fa5906c5b3f7d8f92f228bda40dda721470f9fbf297b5aea617646fac5c03272e970727c621a79141ef5f7de6505e5bfbc388e93343694093934ae4d357fad6aacb"
+priv const PSKT_BINDER: str = "3add4fb2d8fdf822a0ca3cf7678ef5e88dae990141c5924d57bb6fa31b9e5f9d"
+
+priv const PSKT_START: i64 = 1800000000
+priv const PSKT_DAY: i64 = 86400
+priv const PSKT_VALIDITY: CertValidity = CertValidity {
+    not_before: std.time.Timestamp { ns: 1799990000i64 * 1000000000 }
+    not_after: std.time.Timestamp { ns: 1802592000i64 * 1000000000 }
+}
+priv const PSKT_KEY: str = "0123456789abcdef0123456789abcdef"
+
+priv fn pskt_at(after: i64) -> std.time.Timestamp { std.time.Timestamp { ns: (PSKT_START + after) * 1000000000 } }
+
+priv struct PsktServer {
+    tickets: Option<u32> = .Some(7200)
+    key: u8 = 0x5a
+    psk: PskPolicy = .Off
+    auth: Option<ClientAuth> = .None
+    suites: Vec<CipherSuite> = []
+    groups: Vec<Group> = []
+    certified: bool = true
+}
+
+priv fn pskt_server(pki: MtlsPki, move want: PsktServer) -> TlsServer fails { ServerConfigError, CertWriteError } {
+    let cfg = mtls_server_config(pki, .Optional { roots: TrustStore.new() })?
+    let PsktServer { tickets, key, psk, auth, suites, groups, certified } = want
+    cfg.client_auth = auth
+    cfg.tickets = match tickets { .Some(lifetime) => .Some(TicketPolicy.new([key; 32], lifetime)), .None => .None }
+    cfg.external_psk = psk
+    cfg.suites = suites
+    cfg.groups = groups
+    if !certified {
+        for identity in move std.mem.replace<Vec<ServerIdentity>>(mut cfg.identities, []) { identity.wipe() }
+    }
+    TlsServer.from_config(move cfg)?
+}
+
+priv fn pskt_client(pki: MtlsPki, identity: MtlsIdentity = .Absent, resumption: bool = true) -> Client fails { ServerConfigError, CertRejected, CertWriteError } {
+    let cfg = mtls_client_config(pki, identity)?
+    cfg.resumption = resumption
+    Client.from_config(move cfg)
+}
+
+/// One finished handshake after a ticket had time to arrive and data went both ways.
+priv struct PsktDone {
+    peer: PeerInfo
+    who: ServerPeer
+    ticket: Option<SessionTicket>
+    /// Bytes of the server's flights, and how often the caller was asked for a key.
+    flight: u64
+    asked: u64
+    /// Bytes the server sent once it had verified the client's Finished.
+    sent: u64
+}
+
+/// Both ends of a finished handshake; `s2c` holds what the server has sent since.
+priv struct PsktLink {
+    client: Session
+    server: Session
+    peer: PeerInfo
+    who: ServerPeer
+    c2s: std.bytes.Bytes
+    s2c: std.bytes.Bytes
+    flight: u64
+    asked: u64
+}
+
+/// Steps the server over all of `wire`, `chunk` bytes at a time, answering for its caller.
+priv fn pskt_feed(move first: ServerHandshake, mut wire: std.bytes.Bytes, mut tx: std.bytes.Bytes, chunk: u64, known: [(str, str)], mut asked: u64, mut rx: std.bytes.Bytes) -> ServerProgress fails { Error } {
+    loop (cur: ServerHandshake = first) {
+        match cur.step(mut rx, mut tx)? {
+            .Established { session, peer } => break ServerProgress.Established { session, peer }
+            .NeedMore { hs } => {
+                if hs.psk_wanted() is .Some(names) {
+                    asked += 1
+                    let found: Option<(u64, [u8])> = .None
+                    for i in 0..names.len() {
+                        for pair in known {
+                            if found is .None && std.bytes.eq(names[i].view_of(), pair.0) { found = .Some((i, std.bytes.of_str(pair.1))) }
+                        }
+                    }
+                    continue(hs.psk_answer(found))
+                }
+                if wire.is_empty() { break ServerProgress.NeedMore { hs } }
+                let n = std.num.min<u64>(chunk, wire.len())
+                rx.push_bytes(wire.view_of()[0..n])
+                wire.consume(n)
+                continue(hs)
+            }
+        }
+    }
+}
+
+priv fn pskt_link(move client: TlsHandshake, move server: ServerHandshake, known: [(str, str)], chunk: u64) -> PsktLink fails { Error } {
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let asked: u64 = 0
+    let flight: u64 = 0
+    let (c, s, peer) = loop (c: TlsHandshake = client, s: ServerHandshake = server, rounds: u64 = 0) {
+        let stepped: Result<Progress, Error> = try { .Ok(c.step(mut s2c, mut c2s)?) } catch { error => .Err(error) }
+        match move stepped {
+            .Err(error) => { let _ = s.abort(); fail error }
+            .Ok(.Established { session, peer }) => break (session, s, peer)
+            .Ok(.NeedMore { hs }) => {
+                let fed: Result<ServerProgress, Error> = try { .Ok(pskt_feed(move s, mut c2s, mut s2c, chunk, known, mut asked, mut rx)?) } catch { error => .Err(error) }
+                match move fed {
+                    .Err(error) => { let _ = hs.abort(); fail error }
+                    .Ok(.Established { session, .. }) => { session.abort(); let _ = hs.abort(); fail Error.Truncated { at: .ServerHello } }
+                    .Ok(.NeedMore { hs: waiting }) => {
+                        flight += s2c.len()
+                        if rounds > 3 { let _ = hs.abort(); let _ = waiting.abort(); fail Error.Truncated { at: .ServerHello } }
+                        continue(hs, waiting, rounds + 1)
+                    }
+                }
+            }
+        }
+    }
+    let last: Result<ServerProgress, Error> = try { .Ok(pskt_feed(move s, mut c2s, mut s2c, chunk, known, mut asked, mut rx)?) } catch { error => .Err(error) }
+    let (server_session, who) = match move last {
+        .Err(error) => { c.abort(); fail error }
+        .Ok(.NeedMore { hs }) => { let _ = hs.abort(); c.abort(); fail Error.Truncated { at: .Finished } }
+        .Ok(.Established { session, peer }) => (session, peer)
+    }
+    PsktLink { client: c, server: server_session, peer, who, c2s, s2c, flight, asked }
+}
+
+priv fn pskt_run(move first: TlsHandshake, move second: ServerHandshake, now: std.time.Timestamp, known: [(str, str)], chunk: u64 = 65536) -> PsktDone fails { Error } {
+    let PsktLink { client: c, server: server_session, peer, who, c2s, s2c, flight, asked } = pskt_link(move first, move second, known, chunk)?
+    defer c.abort()
+    defer server_session.abort()
+    let sent = s2c.len()
+    s2c.reserve(sealed_len(5))
+    c2s.reserve(sealed_len(5))
+    server_session.seal("hello", mut s2c)?
+    c.seal("world", mut c2s)?
+    let plain = std.bytes.Bytes.new()
+    while c.open(mut s2c, mut plain, mut c2s)? != Opened.NeedMore {}
+    assert std.bytes.eq(plain.view_of(), "hello")
+    plain.clear()
+    while server_session.open(mut c2s, mut plain, mut s2c)? != Opened.NeedMore {}
+    assert std.bytes.eq(plain.view_of(), "world")
+    let ticket = c.take_ticket(now)
+    assert c.take_ticket(now) is .None
+    PsktDone { peer, who, ticket, flight, asked, sent }
+}
+
+/// A full handshake at `after` seconds, for its ticket.
+priv fn pskt_first(client: Client, server: TlsServer, after: i64 = 0) -> PsktDone fails { Error } {
+    let now = pskt_at(after)
+    pskt_run(client.handshake([0x11; 32], now), server.handshake_at([0x22; 32], now), now, [])?
+}
+
+priv fn pskt_again(client: Client, server: TlsServer, move ticket: SessionTicket, after: i64, chunk: u64 = 65536) -> PsktDone fails { Error } {
+    let now = pskt_at(after)
+    pskt_run(client.resume(move ticket, [0x33; 32], now), server.handshake_at([0x44; 32], now), now, [], chunk)?
+}
+
+priv fn pskt_ticket(move done: PsktDone) -> SessionTicket {
+    match move done.ticket { .Some(ticket) => ticket, .None => assert false }
+}
+
+test "the binder and ticket key of RFC 8448" {
+    let master = hex(PSKT_RES_MASTER)
+    let psk = psk_of_ticket(.Sha256, master.view_of(), [0u8, 0u8])
+    assert is_hex(psk.view_of(), PSKT_PSK)
+    let early = psk_early(.Sha256, psk.view_of())
+    assert is_hex(early.view_of(), PSKT_EARLY)
+    let digest: [u8; 32] = [0; 32]
+    hash_into(.Sha256, hex(PSKT_PREFIX).view_of(), mut digest)
+    let binder: [u8; 32] = [0; 32]
+    psk_binder(.Sha256, early.view_of(), false, digest, mut binder)
+    assert is_hex(binder, PSKT_BINDER)
+    // The label alone keeps an external key apart from a ticket.
+    psk_binder(.Sha256, early.view_of(), true, digest, mut binder)
+    assert !is_hex(binder, PSKT_BINDER)
+}
+
+test "a ticket opens only whole and under its key" {
+    let state = TicketState {
+        suite: .Aes256GcmSha384, psk: psk_secret([7u8; 48]), created: 5, since: 3,
+        name: std.slice.to_vec("example.test"), cert: [1, 2, 3], scheme: .Some(.EcdsaP256Sha256),
+    }
+    let sealed = std.bytes.Bytes.new()
+    ticket_seal([9u8; 32], [8u8; 32], state, mut sealed)
+    assert ticket_open([9u8; 32], sealed.view_of()) is .Some(back)
+        && back.suite == .Aes256GcmSha384 && std.bytes.eq(back.psk.view_of(), [7u8; 48]) && back.created == 5 && back.since == 3
+        && std.bytes.eq(back.name.view_of(), "example.test") && std.bytes.eq(back.cert.view_of(), [1, 2, 3])
+        && back.scheme == .Some(.EcdsaP256Sha256)
+    assert ticket_open([10u8; 32], sealed.view_of()) is .None
+    for i in 0..sealed.len() {
+        let bent = sealed.clone()
+        bent.set(i, bent.byte(i) ^ 1)
+        assert ticket_open([9u8; 32], bent.view_of()) is .None
+        assert ticket_open([9u8; 32], sealed.view_of()[0..i]) is .None
+    }
+}
+
+test "every suite resumes, however the bytes arrive, and goes on resuming" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    for suite in SUITES {
+        for chunk in [65536u64, 7, 1] {
+            let server = pskt_server(pki, PsktServer { suites: [suite] })?
+            defer server.close()
+            let client = pskt_client(pki)?
+            defer client.close()
+            let first = pskt_first(client, server)?
+            assert first.peer.auth == .Certificate && !first.who.resumed && first.who.auth is .None
+            let full = first.flight
+            let (scheme, chain_len, not_after) = (first.peer.scheme, first.peer.chain_len, first.peer.not_after)
+            let second = pskt_again(client, server, pskt_ticket(move first), 60, chunk)?
+            assert second.peer.auth == .Resumed && second.who.resumed && second.asked == 0
+            assert second.peer.suite == suite && second.who.suite == suite
+            assert second.peer.scheme == scheme && second.peer.chain_len == chain_len && second.peer.not_after == not_after
+            assert second.flight < full / 2
+            let third = pskt_again(client, server, pskt_ticket(move second), 120)?
+            assert third.peer.auth == .Resumed && third.who.resumed
+        }
+    }
+}
+
+test "tickets go only to clients that ask, from servers with a policy and a clock" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let server = pskt_server(pki, PsktServer {})?
+    defer server.close()
+    let silent = pskt_server(pki, PsktServer { tickets: .None })?
+    defer silent.close()
+    let plain = pskt_client(pki, .Absent, false)?
+    defer plain.close()
+    let client = pskt_client(pki)?
+    defer client.close()
+    let done = pskt_first(plain, server)?
+    assert done.ticket is .None && done.sent == 0
+    let done = pskt_first(client, server)?
+    assert done.ticket is .Some(_) && done.sent > 0
+    assert pskt_first(client, silent)?.ticket is .None
+    let now = pskt_at(0)
+    assert pskt_run(client.handshake([1u8; 32], now), server.handshake([2; 32]), now, [])?.ticket is .None
+    // And a server without a clock does not take one it made before.
+    let ticket = pskt_ticket(pskt_first(client, server)?)
+    let again = pskt_run(client.resume(move ticket, [1u8; 32], now), server.handshake([2; 32]), now, [])?
+    assert again.peer.auth == .Certificate && !again.who.resumed
+}
+
+test "a client keeps the last ticket, at most seven days, and none of lifetime zero" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let server = pskt_server(pki, PsktServer { tickets: .None })?
+    defer server.close()
+    let client = pskt_client(pki)?
+    defer client.close()
+    let plain = pskt_client(pki, .Absent, false)?
+    defer plain.close()
+    for (first, second, asks, want) in [(0u32, 0u32, true, 0u32), (60, 0, true, 60), (60, 90, true, 90), (0xffff_ffff, 0, true, TICKET_MAX_LIFETIME), (60, 60, false, 0)] {
+        let hello = if asks { client.handshake([1; 32], pskt_at(0)) } else { plain.handshake([1; 32], pskt_at(0)) }
+        let link = pskt_link(move hello, server.handshake_at([2; 32], pskt_at(0)), [], 65536)?
+        let PsktLink { client: c, server: s, c2s, s2c, .. } = link
+        defer c.abort()
+        defer s.abort()
+        for lifetime in [first, second] {
+            let msg = std.bytes.Bytes.new()
+            msg.push_bytes([4, 0, 0, 15])
+            msg.push_u32_be(lifetime)
+            msg.push_bytes([0, 0, 0, 0, 1, 7, 0, 1, 9, 0, 0])
+            s.state.write.seal(.Handshake, msg.view_of(), mut s2c)
+        }
+        let data = std.bytes.Bytes.new()
+        while c.open(mut s2c, mut data, mut c2s)? != Opened.NeedMore {}
+        let kept = match c.take_ticket(pskt_at(0)) { .Some(ticket) => ticket.lifetime, .None => 0 }
+        assert kept == want
+    }
+}
+
+test "a retry keeps the ticket and binds it over both hellos" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let server = pskt_server(pki, PsktServer { groups: [.Secp256r1] })?
+    defer server.close()
+    let client = pskt_client(pki)?
+    defer client.close()
+    for chunk in [65536u64, 5] {
+        let first = pskt_first(client, server)?
+        assert first.peer.group == .Secp256r1
+        let second = pskt_again(client, server, pskt_ticket(move first), 1, chunk)?
+        assert second.peer.auth == .Resumed && second.who.resumed && second.peer.group == .Secp256r1
+    }
+}
+
+test "a ticket of another hash falls back to a certificate, with a retry and without" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let wide = pskt_server(pki, PsktServer { suites: [.Aes256GcmSha384] })?
+    defer wide.close()
+    let client = pskt_client(pki)?
+    defer client.close()
+    for groups in [0u8, 1] {
+        let other = pskt_server(pki, PsktServer { suites: [.Aes128GcmSha256], groups: if groups == 1 { [.Secp256r1] } else { [] } })?
+        defer other.close()
+        let done = pskt_again(client, other, pskt_ticket(pskt_first(client, wide)?), 1)?
+        assert done.peer.auth == .Certificate && !done.who.resumed && done.peer.suite == .Aes128GcmSha256
+    }
+    // Where the server has both, the ticket's hash decides over its own order.
+    let both = pskt_server(pki, PsktServer { suites: [.Aes128GcmSha256, .Aes256GcmSha384] })?
+    defer both.close()
+    let done = pskt_again(client, both, pskt_ticket(pskt_first(client, wide)?), 1)?
+    assert done.peer.auth == .Resumed && done.peer.suite == .Aes256GcmSha384
+}
+
+test "the server judges a ticket's age, clock, key and name" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let server = pskt_server(pki, PsktServer { tickets: .Some(100) })?
+    defer server.close()
+    let rekeyed = pskt_server(pki, PsktServer { key: 0x5b })?
+    defer rekeyed.close()
+    let client = pskt_client(pki)?
+    defer client.close()
+    // The client's clock stands still, so only the server's decides.
+    for (late, resumed) in [(0i64, true), (100, true), (101, false), (-1, false)] {
+        let ticket = pskt_ticket(pskt_first(client, server)?)
+        let done = pskt_run(client.resume(move ticket, [3; 32], pskt_at(0)), server.handshake_at([4; 32], pskt_at(late)), pskt_at(0), [])?
+        assert done.who.resumed == resumed && (done.peer.auth == .Resumed) == resumed
+    }
+    let done = pskt_again(client, rekeyed, pskt_ticket(pskt_first(client, server)?), 1)?
+    assert !done.who.resumed
+    // Another name than the one the ticket was made for.
+    let cfg = srv_share_config(ServerConfig { identities: [], tickets: .Some(TicketPolicy.new([1u8; 32], 100)) })
+    defer srv_wipe_shared_config(move cfg)
+    let policy = TicketPolicy.new([1u8; 32], 100)
+    let state = TicketState { suite: .Aes128GcmSha256, psk: psk_secret([1u8; 32]), created: PSKT_START, since: PSKT_START, name: std.slice.to_vec("a.test") }
+    assert srv_ticket_holds(state, cfg, policy, .Aes128GcmSha256, "a.test", pskt_at(0)) is .Some(_)
+    assert srv_ticket_holds(state, cfg, policy, .ChaCha20Poly1305Sha256, "a.test", pskt_at(0)) is .Some(_)
+    assert srv_ticket_holds(state, cfg, policy, .Aes256GcmSha384, "a.test", pskt_at(0)) is .None
+    assert srv_ticket_holds(state, cfg, policy, .Aes128GcmSha256, "b.test", pskt_at(0)) is .None
+    assert srv_ticket_holds(state, cfg, policy, .Aes128GcmSha256, "", pskt_at(0)) is .None
+    // Made by a resumption: older proof than ticket, and not good before it was made.
+    state.since = PSKT_START - 50
+    assert srv_ticket_holds(state, cfg, policy, .Aes128GcmSha256, "a.test", pskt_at(0)) is .Some(_)
+    assert srv_ticket_holds(state, cfg, policy, .Aes128GcmSha256, "a.test", pskt_at(-1)) is .None
+}
+
+test "resumption after resumption ends seven days after the certificates" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let server = pskt_server(pki, PsktServer { tickets: .Some(TICKET_MAX_LIFETIME) })?
+    defer server.close()
+    let client = pskt_client(pki)?
+    defer client.close()
+    let ticket = pskt_ticket(pskt_first(client, server)?)
+    for day in 1i64..=7 {
+        let done = pskt_again(client, server, move ticket, day * PSKT_DAY)?
+        assert done.who.resumed && done.peer.auth == .Resumed
+        ticket = pskt_ticket(move done)
+    }
+    let state = match ticket_open([0x5au8; 32], ticket.ticket.view_of()) { .Some(state) => state, .None => assert false }
+    assert state.since == PSKT_START && state.created == PSKT_START + 7 * PSKT_DAY
+    let done = pskt_again(client, server, move ticket, 7 * PSKT_DAY + 1)?
+    assert !done.who.resumed && done.peer.auth == .Certificate
+    // The server holds to it on its own, whatever the client offers.
+    let cfg = srv_share_config(ServerConfig { identities: [] })
+    defer srv_wipe_shared_config(move cfg)
+    let policy = TicketPolicy.new([1u8; 32], TICKET_MAX_LIFETIME)
+    assert srv_ticket_holds(state, cfg, policy, state.suite, "example.test", pskt_at(7 * PSKT_DAY)) is .Some(_)
+    assert srv_ticket_holds(state, cfg, policy, state.suite, "example.test", pskt_at(7 * PSKT_DAY + 1)) is .None
+}
+
+priv fn pskt_offers_not(move cfg: ClientConfig, ticket: SessionTicket) {
+    let other = Client.from_config(move cfg)
+    assert hs_ticket_offer(other.cfg, ticket, pskt_at(0)) is .None
+    other.close()
+}
+
+test "a client offers a ticket only where it still speaks for the server" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let server = pskt_server(pki, PsktServer {})?
+    defer server.close()
+    let client = pskt_client(pki)?
+    defer client.close()
+    let ticket = pskt_ticket(pskt_first(client, server)?)
+    assert hs_ticket_offer(client.cfg, ticket, pskt_at(0)) is .Some(_)
+    assert hs_ticket_offer(client.cfg, ticket, pskt_at(7200)) is .Some(_)
+    assert hs_ticket_offer(client.cfg, ticket, pskt_at(7201)) is .None
+    assert hs_ticket_offer(client.cfg, ticket, pskt_at(-1)) is .None
+    let named = mtls_client_config(pki, .Absent)?
+    named.server_name = .Dns { name: "other.test" }
+    pskt_offers_not(move named, ticket)
+    let strangers = mtls_roots(pki.other_ca.view_of())?
+    let trusting = mtls_client_config(pki, .Absent)?
+    trusting.roots = strangers
+    pskt_offers_not(move trusting, ticket)
+    pskt_offers_not(mtls_client_config(pki, .Trusted)?, ticket)
+    // Not before it came, even within the second.
+    ticket.received = std.time.Timestamp { ns: PSKT_START * 1000000000 + 500 }
+    assert hs_ticket_offer(client.cfg, ticket, pskt_at(0)) is .None
+    ticket.received = pskt_at(0)
+    // The age is obfuscated, and wraps (§4.2.11.1).
+    ticket.age_add = 0xffff_ffff
+    assert hs_ticket_offer(client.cfg, ticket, pskt_at(1)) is .Some(offer) && offer.age == 999
+    // Not past the certificate the server once showed.
+    ticket.past.not_after = PSKT_START + 5
+    assert hs_ticket_offer(client.cfg, ticket, pskt_at(5)) is .Some(_)
+    assert hs_ticket_offer(client.cfg, ticket, pskt_at(6)) is .None
+}
+
+test "revocation ends resumption on both sides" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let clean = pskt_server(pki, PsktServer { auth: .Some(.Required { roots: crlt_mtls_roots(pki, [])? }) })?
+    defer clean.close()
+    let serial: Vec<u8> = [0]
+    crlt_append(mut serial, mtls_serial(4))
+    let revoking = pskt_server(pki, PsktServer { auth: .Some(.Required { roots: crlt_mtls_roots(pki, [serial])? }) })?
+    defer revoking.close()
+    let client = pskt_client(pki, .Trusted)?
+    defer client.close()
+    let done = pskt_again(client, clean, pskt_ticket(pskt_first(client, clean)?), 1)?
+    assert done.who.auth == .Some(.Resumed)
+    let fault: Option<CertError> = try { let _ = pskt_again(client, revoking, pskt_ticket(move done), 2)?; .None } catch { Error.Cert { fault, .. } => .Some(fault), _ => .None }
+    assert fault == .Some(CertError.Revoked)
+    // A client whose own list has run out goes back to the certificate, which needs a new one.
+    let roots = crlt_mtls_roots(pki, [])?
+    let cfg = mtls_client_config(pki, .Absent)?
+    cfg.roots = roots
+    cfg.resumption = true
+    let listed = Client.from_config(move cfg)
+    defer listed.close()
+    let open = pskt_server(pki, PsktServer {})?
+    defer open.close()
+    let ticket = pskt_ticket(pskt_first(listed, open)?)
+    assert hs_ticket_offer(listed.cfg, ticket, pskt_at(1000)) is .Some(_)
+    assert hs_ticket_offer(listed.cfg, ticket, pskt_at(1001)) is .None
+}
+
+test "a resumed client keeps its certificate, which is judged again" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let server = pskt_server(pki, PsktServer { auth: .Some(.Required { roots: mtls_roots(pki.ca.view_of())? }) })?
+    defer server.close()
+    // The same ticket key, and a policy that no longer trusts that authority.
+    let stricter = pskt_server(pki, PsktServer { auth: .Some(.Optional { roots: mtls_roots(pki.other_ca.view_of())? }) })?
+    defer stricter.close()
+    let open = pskt_server(pki, PsktServer {})?
+    defer open.close()
+    let client = pskt_client(pki, .Trusted)?
+    defer client.close()
+    let first = pskt_first(client, server)?
+    assert first.who.auth == .Some(.Certificate)
+    let second = pskt_again(client, server, pskt_ticket(move first), 1)?
+    assert second.who.resumed && second.who.auth == .Some(.Resumed) && second.who.scheme is .Some(_)
+    assert second.who.peer_cert_der is .Some(der) && std.bytes.eq(der.view_of(), pki.client.view_of())
+    // And through the ticket of a resumed session.
+    let third = pskt_again(client, server, pskt_ticket(move second), 2)?
+    assert third.who.auth == .Some(.Resumed) && third.who.peer_cert_der is .Some(_)
+    let refused: bool = try { let _ = pskt_again(client, stricter, pskt_ticket(move third), 3)?; false } catch { Error.Cert { .. } => true, _ => false }
+    assert refused
+    // A server that asks for no certificate does not take one from a ticket.
+    let done = pskt_again(client, open, pskt_ticket(pskt_first(client, server)?), 1)?
+    assert !done.who.resumed && done.who.auth is .None
+}
+
+test "a client certificate that expires ends resumption" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let brief = CertValidity { not_before: PSKT_VALIDITY.not_before, not_after: pskt_at(50) }
+    pki.client = cert_client_leaf_p256(MTLS_URI, brief, pki.ca.view_of(), MTLS_CA_KEY, MTLS_CLIENT_KEY, mtls_serial(9))?
+    let server = pskt_server(pki, PsktServer { auth: .Some(.Required { roots: mtls_roots(pki.ca.view_of())? }) })?
+    defer server.close()
+    let client = pskt_client(pki, .Trusted)?
+    defer client.close()
+    assert pskt_again(client, server, pskt_ticket(pskt_first(client, server)?), 50)?.who.resumed
+    let refused: bool = try { let _ = pskt_again(client, server, pskt_ticket(pskt_first(client, server)?), 51)?; false } catch { Error.Cert { .. } => true, _ => false }
+    assert refused
+}
+
+test "a ticket without a certificate does not pass where one is required" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let optional = pskt_server(pki, PsktServer { auth: .Some(.Optional { roots: mtls_roots(pki.ca.view_of())? }) })?
+    defer optional.close()
+    let required = pskt_server(pki, PsktServer { auth: .Some(.Required { roots: mtls_roots(pki.ca.view_of())? }) })?
+    defer required.close()
+    let client = pskt_client(pki)?
+    defer client.close()
+    let done = pskt_again(client, optional, pskt_ticket(pskt_first(client, optional)?), 1)?
+    assert done.who.resumed && done.who.auth is .None && done.who.peer_cert_der is .None
+    let refused: bool = try { let _ = pskt_again(client, required, pskt_ticket(move done), 2)?; false } catch { _ => true }
+    assert refused
+}
+
+priv fn pskt_external(pki: MtlsPki, identity: str, key: str) -> Client fails { ServerConfigError, CertRejected, CertWriteError } {
+    let cfg = mtls_client_config(pki, .Absent)?
+    cfg.external_psk = ExternalPsk.new(identity, key)
+    cfg.resumption = true
+    Client.from_config(move cfg)
+}
+
+priv fn pskt_external_run(client: Client, server: TlsServer, chunk: u64 = 65536) -> PsktDone fails { Error } {
+    let now = pskt_at(0)
+    pskt_run(client.handshake([0x11; 32], now), server.handshake_at([0x22; 32], now), now, [("other", "0000000000000000"), ("sensor-1", PSKT_KEY)], chunk)?
+}
+
+test "an external key stands in for certificates on both sides" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let client = pskt_external(pki, "sensor-1", PSKT_KEY)?
+    defer client.close()
+    for retry in [false, true] {
+        for chunk in [65536u64, 1] {
+            // No certificate at all on this server.
+            let server = pskt_server(pki, PsktServer { psk: .Required, certified: false, groups: if retry { [.Secp256r1] } else { [] } })?
+            defer server.close()
+            let done = pskt_external_run(client, server, chunk)?
+            assert done.peer.auth == .ExternalPsk && done.peer.scheme is .None && done.peer.suite.hash() == .Sha256
+            assert done.who.auth == .Some(.ExternalPsk) && !done.who.resumed && done.asked == 1
+            assert done.who.psk_identity is .Some(name) && std.bytes.eq(name.view_of(), "sensor-1")
+            // The client still has the key, so there is no ticket.
+            assert done.ticket is .None
+        }
+    }
+}
+
+test "an unknown identity gets a certificate or a refusal, a wrong key only a refusal" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let optional = pskt_server(pki, PsktServer { psk: .Optional })?
+    defer optional.close()
+    let required = pskt_server(pki, PsktServer { psk: .Required })?
+    defer required.close()
+    let off = pskt_server(pki, PsktServer {})?
+    defer off.close()
+    let stranger = pskt_external(pki, "sensor-2", PSKT_KEY)?
+    defer stranger.close()
+    let wrong = pskt_external(pki, "sensor-1", "another key of enough length")?
+    defer wrong.close()
+    let none = pskt_client(pki)?
+    defer none.close()
+    let done = pskt_external_run(stranger, optional)?
+    assert done.peer.auth == .Certificate && done.who.auth is .None && done.who.psk_identity is .None && done.asked == 1
+    let done = pskt_external_run(stranger, off)?
+    assert done.peer.auth == .Certificate && done.asked == 0
+    let done = pskt_external_run(none, optional)?
+    assert done.peer.auth == .Certificate && done.asked == 0
+    assert pskt_refusal(stranger, required) == .Some((Rule.UnknownPsk, Alert.DecryptError))
+    assert pskt_refusal(wrong, required) == .Some((Rule.BadPskBinder, Alert.DecryptError))
+    assert pskt_refusal(wrong, optional) == .Some((Rule.BadPskBinder, Alert.DecryptError))
+    assert pskt_refusal(none, required) == .Some((Rule.UnknownPsk, Alert.DecryptError))
+}
+
+priv fn pskt_refusal(client: Client, server: TlsServer) -> Option<(Rule, Alert)> {
+    try { let _ = pskt_external_run(client, server)?; .None } catch {
+        Error.Protocol { rule, .. } => .Some((rule, rule.alert()))
+        _ => .None
+    }
+}
+
+/// The record a resuming client opens with, and one that offers an external key.
+priv fn pskt_hello(client: Client, move ticket: Option<SessionTicket>) -> std.bytes.Bytes fails { Error } {
+    let now = pskt_at(1)
+    let hs = match move ticket { .Some(t) => client.resume(move t, [5; 32], now), .None => client.handshake([5; 32], now) }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    match hs.step(mut rx, mut tx)? {
+        .NeedMore { hs: waiting } => { let _ = waiting.abort() }
+        .Established { session, .. } => session.abort()
+    }
+    tx
+}
+
+/// Whether `server` took a key from this ClientHello record.
+priv fn pskt_takes(server: TlsServer, record: [u8]) -> bool {
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(record)
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let asked: u64 = 0
+    let took: Result<bool, Error> = try {
+        match pskt_feed(server.handshake_at([6; 32], pskt_at(1)), mut wire, mut tx, 65536, [("sensor-1", PSKT_KEY)], mut asked, mut rx)? {
+            .Established { session, .. } => { session.abort(); .Ok(true) }
+            .NeedMore { hs } => {
+                let by_psk = match hs.state { .WaitClientFinished { flight } => flight.resumed || flight.psk_identity is .Some(_), _ => false }
+                let _ = hs.abort()
+                .Ok(by_psk)
+            }
+        }
+    } catch { error => .Err(error) }
+    took is .Ok(true)
+}
+
+test "no changed ClientHello is taken by its key" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let server = pskt_server(pki, PsktServer { psk: .Optional })?
+    defer server.close()
+    let client = pskt_client(pki)?
+    defer client.close()
+    let keyed = pskt_external(pki, "sensor-1", PSKT_KEY)?
+    defer keyed.close()
+    let hellos = [pskt_hello(client, .Some(pskt_ticket(pskt_first(client, server)?)))?, pskt_hello(keyed, .None)?]
+    let seed: u64 = 0x9e3779b97f4a7c15
+    for hello in hellos {
+        assert pskt_takes(server, hello.view_of())
+        // Every byte of the message; the record's legacy version (§5.1) is not in the transcript.
+        for at in 5..hello.len() {
+            let bent = hello.clone()
+            bent.set(at, bent.byte(at) ^ (1u64 << (fuzz_step(mut seed) % 8)).to_u8())
+            assert !pskt_takes(server, bent.view_of())
+        }
+        let base = std.slice.to_vec(hello.view_of()[5..hello.len()])
+        for i in 1..3000u64 {
+            let msg = fuzz_hello_case(base, mut seed, i)
+            if std.bytes.eq(msg.view_of(), base.view_of()) || msg.is_empty() { continue }
+            let record = std.bytes.Bytes.new()
+            push_plain_record(.Handshake, HS_LEGACY_VERSION, msg.view_of(), mut record)
+            assert !pskt_takes(server, record.view_of())
+        }
+    }
+}
+
+/// The server's first flight for the client flight in `c2s`.
+priv fn pskt_flight(server: TlsServer, mut c2s: std.bytes.Bytes, mut s2c: std.bytes.Bytes) {
+    let ok: bool = try {
+        match server.handshake_at([6; 32], pskt_at(1)).step(mut c2s, mut s2c)? {
+            .NeedMore { hs } => { let _ = hs.abort() }
+            .Established { session, .. } => session.abort()
+        }
+        true
+    } catch { _ => false }
+    assert ok
+}
+
+test "a client takes only the key it offered" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let server = pskt_server(pki, PsktServer { suites: [.Aes128GcmSha256] })?
+    defer server.close()
+    let client = pskt_client(pki)?
+    defer client.close()
+    for change in 0u64..5 {
+        let ticket = pskt_ticket(pskt_first(client, server)?)
+        let s2c = std.bytes.Bytes.new()
+        let c2s = std.bytes.Bytes.new()
+        let c = match client.resume(move ticket, [5; 32], pskt_at(1)).step(mut s2c, mut c2s)? {
+            .NeedMore { hs } => hs
+            .Established { session, .. } => { session.abort(); assert false }
+        }
+        pskt_flight(server, mut c2s, mut s2c)
+        // ServerHello ends in pre_shared_key: 00 29 00 02 and the index.
+        let end = 5 + be16(s2c.view_of(), 3).to_u64()
+        assert std.bytes.eq(s2c.view_of()[end - 6..end], [0, 0x29, 0, 2, 0, 0])
+        let msg = std.slice.to_vec(s2c.view_of()[5..end])
+        let unasked: Option<Rule> = try { let _ = hs_read_hello(msg.view_of(), array32(msg.view_of()[39..71]), false)?; .None } catch { RuleBroken { rule } => .Some(rule) }
+        assert unasked == .Some(Rule.UnsupportedPsk)
+        if change == 1 { s2c.set(end - 1, 1) }
+        if change == 2 { s2c.set(end - 2, 1) }
+        // The key under a suite of another hash (§4.2.11).
+        if change == 3 { assert s2c.byte(76) == 0x13 && s2c.byte(77) == 1; s2c.set(77, 2) }
+        // An index of three octets, every length around it right.
+        if change == 4 {
+            let rest = std.slice.to_vec(s2c.view_of()[end..s2c.len()])
+            s2c.truncate(end)
+            s2c.push_byte(0)
+            for at in [end - 3, 80, 8, 4] { s2c.set(at, s2c.byte(at) + 1) }
+            s2c.push_bytes(rest.view_of())
+        }
+        let rule: Option<Rule> = try {
+            match c.step(mut s2c, mut c2s)? {
+                .NeedMore { hs } => { let _ = hs.abort() }
+                .Established { session, .. } => session.abort()
+            }
+            .None
+        } catch { Error.Protocol { rule, .. } => .Some(rule), _ => .Some(Rule.InternalError) }
+        assert rule == (match change { 0 => Option.None, 4 => Option.Some(Rule.Decode), _ => Option.Some(Rule.IllegalParameter) })
+    }
+}
+
+test "configurations with pre-shared keys are checked" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    for lifetime in [0u32, TICKET_MAX_LIFETIME + 1] {
+        let refused: bool = try { pskt_server(pki, PsktServer { tickets: .Some(lifetime) })?.close(); false } catch { ServerConfigError.BadTicketLifetime => true, _ => false }
+        assert refused
+    }
+    let refused: bool = try {
+        pskt_server(pki, PsktServer { psk: .Optional, auth: .Some(.Optional { roots: mtls_roots(pki.ca.view_of())? }) })?.close()
+        false
+    } catch { ServerConfigError.PskWithClientAuth => true, _ => false }
+    assert refused
+    let refused: bool = try { pskt_server(pki, PsktServer { psk: .Optional, certified: false })?.close(); false } catch { ServerConfigError.EmptyChain => true, _ => false }
+    assert refused
+    assert ExternalPsk.new("", "key") is .None && ExternalPsk.new("name", "") is .None
+    let policy = TicketPolicy.new([0x41u8; 32])
+    assert "${policy}" == "<REDACTED>"
+}
+
+test "a long client certificate travels in a ticket, a longer one gets none" {
+    for (padding, kept) in [(9000u64, true), (13000, false)] {
+        let pki = mtls_pki_at(PSKT_VALIDITY)?
+        let uri = MTLS_URI.clone()
+        uri.push(std.text.repeat("a", padding))
+        pki.client = cert_client_leaf_p256(uri, PSKT_VALIDITY, pki.ca.view_of(), MTLS_CA_KEY, MTLS_CLIENT_KEY, mtls_serial(9))?
+        let server = pskt_server(pki, PsktServer { auth: .Some(.Required { roots: mtls_roots(pki.ca.view_of())? }) })?
+        defer server.close()
+        let client = pskt_client(pki, .Trusted)?
+        defer client.close()
+        let first = pskt_first(client, server)?
+        assert first.who.auth == .Some(.Certificate) && (first.ticket is .Some(_)) == kept && (first.sent > 0) == kept
+        if kept {
+            let done = pskt_again(client, server, pskt_ticket(move first), 1, 100)?
+            assert done.who.auth == .Some(.Resumed) && done.who.peer_cert_der is .Some(der) && der.len() > padding
+        }
+    }
+}
+
+test "a ClientHello longer than a record offers the longest ticket" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let server = pskt_server(pki, PsktServer {})?
+    defer server.close()
+    let client = pskt_client(pki)?
+    defer client.close()
+    let ticket = pskt_ticket(pskt_first(client, server)?)
+    ticket.ticket = Vec.filled(TICKET_MAX_KEPT, 7u8)
+    let done = pskt_again(client, server, move ticket, 1)?
+    assert done.peer.auth == .Certificate && !done.who.resumed
+}
+
+test "a name longer than any host gets no ticket and breaks nothing" {
+    let pki = mtls_pki_at(PSKT_VALIDITY)?
+    let server = pskt_server(pki, PsktServer {})?
+    defer server.close()
+    for len in [250u64, 255, 256, 400] {
+        let cfg = mtls_client_config(pki, .Absent)?
+        cfg.resumption = true
+        let name = ""
+        for i in 0..len { name.push(if i % 50 == 49 { "." } else { "a" }) }
+        cfg.server_name = .Dns { name }
+        let client = Client.from_config(move cfg)
+        defer client.close()
+        // The name matches no certificate, so the client refuses; the server must only not trap.
+        let refused: bool = try { let _ = pskt_first(client, server)?; false } catch { _ => true }
+        assert refused
+    }
+}

@@ -579,7 +579,7 @@ priv fn build_peer_info(out: RawStepOut, alpn_buf: [u8]) -> tls.PeerInfo fails {
     tls.PeerInfo {
         suite,
         group,
-        scheme,
+        scheme: .Some(scheme),
         alpn,
         chain_len: out.chain_len.to_u8(),
         not_after: out.not_after,

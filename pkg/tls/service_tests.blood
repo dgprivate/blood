@@ -363,7 +363,7 @@ priv layer PassthroughTls: Tls {
             peer: PeerInfo {
                 suite: .Aes128GcmSha256,
                 group: .X25519,
-                scheme: .Ed25519,
+                scheme: .Some(.Ed25519),
                 alpn: .Some("mock"),
                 chain_len: 1,
                 not_after: 0,
@@ -471,7 +471,7 @@ test "Unaudited completes a TLS 1.3 loopback with seal, multi-record, open, reke
             [.Ed25519],
         )?
         assert peer.alpn == .Some("h2")
-        assert peer.scheme == .Ed25519
+        assert peer.scheme == .Some(.Ed25519)
         assert Tls.is_alive(conn)
         assert !Tls.peer_closed(conn)
 

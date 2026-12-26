@@ -334,7 +334,7 @@ keys), and RSA PKCS#1 v1.5 (certificate signature verification only).
 **Explicit non-goals (not implemented or out of scope):**
 
 - TLS 1.2 and earlier protocol versions.
-- Session resumption (`NewSessionTicket` is parsed and discarded) and 0-RTT early data.
+- 0-RTT early data and the `psk_ke` mode (resumption and external keys use `psk_dhe_ke`; see `psk.blood`).
 - The CertificateRequest `certificate_authorities` extension and post-handshake client authentication.
 - Revocation checking via OCSP or OCSP stapling; delta, partitioned and indirect CRLs; fetching CRLs.
 - Post-quantum key exchange or signatures (`X25519MLKEM768`, ML-DSA) and `X448`.

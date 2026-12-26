@@ -348,8 +348,13 @@ pub enum Rule {
     /// §4.2.8: a key share of the wrong length, off its curve, at infinity, or whose X25519
     /// result is all zero.
     BadKeyShare
-    /// §4.2.11: a pre-shared key or early data selected; neither is ever offered.
+    /// §4.2.11: a pre-shared key selected that was not offered, or early data, which never is.
     UnsupportedPsk
+    /// §4.2.11.2: the binder of the pre-shared key does not verify.
+    BadPskBinder
+    /// §4.2.11: the server takes only pre-shared keys and knows none of those offered. Answered
+    /// like `BadPskBinder`, so a peer cannot tell a known identity from an unknown one.
+    UnknownPsk
     /// §4.4.3: CertificateVerify under a scheme that was not offered, may not sign a handshake,
     /// or does not fit the leaf's key.
     BadSignatureScheme
@@ -388,6 +393,7 @@ pub fn Rule.alert(r: Rule) -> Alert {
         Rule.SecondHelloRetry => Alert.UnexpectedMessage
         Rule.BadKeyShare => Alert.IllegalParameter
         Rule.UnsupportedPsk => Alert.IllegalParameter
+        Rule.BadPskBinder | Rule.UnknownPsk => Alert.DecryptError
         Rule.BadSignatureScheme => Alert.IllegalParameter
         Rule.BadCertificateVerify => Alert.DecryptError
         Rule.CertificateRequired => Alert.CertificateRequired
@@ -945,6 +951,11 @@ pub struct ServerConfig {
     pub groups: Vec<Group> = []
     /// Client-certificate policy; absent disables client authentication.
     pub client_auth: Option<ClientAuth> = .None
+    /// Session tickets; absent sends and takes none.
+    pub tickets: Option<TicketPolicy> = .None
+    /// Pre-shared keys provisioned outside TLS. Not together with `client_auth`: a session holds
+    /// one proof of who the client is.
+    pub external_psk: PskPolicy = .Off
 }
 
 @derive(Eq, Show, Copy)
@@ -959,6 +970,10 @@ pub enum ServerConfigError {
     BadFallback
     BadName
     EmptyClientRoots
+    /// `external_psk` together with `client_auth`.
+    PskWithClientAuth
+    /// A ticket lifetime of 0 or over `TICKET_MAX_LIFETIME`.
+    BadTicketLifetime
 }
 
 /// Wipes and consumes this identity's linear private key.
@@ -969,6 +984,7 @@ pub fn ServerIdentity.wipe(move id: ServerIdentity) {
 
 /// Wipes and consumes every identity's linear private key in `cfg`.
 pub fn ServerConfig.wipe(move cfg: ServerConfig) {
+    psk_wipe_policy(mut cfg.tickets)
     let ServerConfig { identities, .. } = cfg
     for identity in move identities { identity.wipe() }
 }
@@ -989,6 +1005,8 @@ priv struct SharedServerConfig {
     priv suites: Vec<CipherSuite>
     priv groups: Vec<Group>
     priv client_auth: Option<SharedClientAuth>
+    priv tickets: Option<TicketPolicy>
+    priv external_psk: PskPolicy
 }
 
 priv fn srv_share_key(move k: ServerKey) -> SharedServerKey {
@@ -1002,7 +1020,7 @@ priv fn srv_wipe_shared_key(move k: SharedServerKey) {
 }
 
 priv fn srv_share_config(move cfg: ServerConfig) -> SharedServerConfig {
-    let ServerConfig { identities, fallback, alpn, suites, groups, client_auth } = cfg
+    let ServerConfig { identities, fallback, alpn, suites, groups, client_auth, tickets, external_psk } = cfg
     let shared: Vec<SharedServerIdentity> = []
     for identity in move identities {
         let ServerIdentity { chain, key, names } = identity
@@ -1013,10 +1031,11 @@ priv fn srv_share_config(move cfg: ServerConfig) -> SharedServerConfig {
         .Some(.Required { roots }) => .Some(.Required { roots: std.sync.Shared.new<TrustStore>(move roots) })
         .None => .None
     }
-    SharedServerConfig { identities: shared, fallback, alpn, suites, groups, client_auth: shared_auth }
+    SharedServerConfig { identities: shared, fallback, alpn, suites, groups, client_auth: shared_auth, tickets, external_psk }
 }
 
 priv fn srv_wipe_shared_config(move cfg: SharedServerConfig) {
+    psk_wipe_policy(mut cfg.tickets)
     let SharedServerConfig { identities, client_auth, .. } = cfg
     for identity in move identities {
         let SharedServerIdentity { key, .. } = identity
@@ -1048,6 +1067,9 @@ priv struct ServerHello {
     priv early_data: bool
     priv early_left: u64
     priv idle: u8
+    /// The identities the caller is being asked about, and what it answered.
+    priv psk_asked: Option<Vec<Vec<u8>>> = .None
+    priv psk: PskAnswer = .Unasked
 }
 
 priv struct ServerFlight {
@@ -1068,6 +1090,12 @@ priv struct ServerFlight {
     /// Verified client leaf and its CertificateVerify scheme, when supplied.
     priv peer_cert: Option<Vec<u8>> = .None
     priv peer_scheme: Option<SigScheme> = .None
+    priv auth: Option<PeerAuth> = .None
+    /// The identity of the external key both sides proved.
+    priv psk_identity: Option<Vec<u8>> = .None
+    /// The ticket that goes out once the client's Finished verified.
+    priv mint: Option<TicketMint> = .None
+    priv resumed: bool = false
 }
 
 /// The server handshake (RFC 8446 §A.2), one variant per message it waits for. Linear like the
@@ -1096,8 +1124,15 @@ pub struct ServerPeer {
     pub alpn: Option<str>
     /// The client CertificateVerify scheme, when a certificate was supplied.
     pub scheme: Option<SigScheme> = .None
-    /// The verified client leaf, absent for unauthenticated and declined optional clients.
+    /// The verified client leaf, absent for unauthenticated and declined optional clients. On a
+    /// resumed session, the one the first handshake verified, its path verified again.
     priv peer_cert_der: Option<Vec<u8>> = .None
+    /// How the client was authenticated; `None` when it was not.
+    pub auth: Option<PeerAuth> = .None
+    /// The identity of the external key that authenticated the client.
+    pub psk_identity: Option<Vec<u8>> = .None
+    /// Whether this session continues an earlier one.
+    pub resumed: bool = false
 }
 
 /// What a client asks of one connection. This is unconditionally linear, even without an identity.
@@ -1114,6 +1149,10 @@ pub struct ClientConfig {
     pub groups: Vec<Group> = []
     /// Certificate and signing key offered when a server requests client authentication.
     pub client_identity: Option<ClientIdentity> = .None
+    /// Ask the server for tickets and keep the last one for `Session.take_ticket`.
+    pub resumption: bool = false
+    /// A key to offer. A server that does not take it must show a certificate `roots` accepts.
+    pub external_psk: Option<ExternalPsk> = .None
 }
 
 /// Each handshake shares the roots and any client signing key, and owns its other settings.
@@ -1124,6 +1163,8 @@ priv struct ClientHandshakeConfig {
     priv sig_schemes: Vec<SigScheme>
     priv groups: Vec<Group> = []
     priv client_identity: Option<ClientIdentity> = .None
+    priv resumption: bool = false
+    priv external_psk: Option<ExternalPsk> = .None
 }
 
 /// A reusable client configuration. Each handshake shares its trust store instead of copying
@@ -1152,13 +1193,16 @@ pub struct TrustStore { priv anchors: Vec<TrustAnchor>, priv skipped: u64 = 0, p
 pub struct PeerInfo {
     pub suite: CipherSuite
     pub group: Group
-    pub scheme: SigScheme
+    /// The scheme of the server's CertificateVerify, in the first handshake when this one resumed
+    /// it; `None` when an external key authenticated the server.
+    pub scheme: Option<SigScheme>
     /// The protocol the server chose among `ClientConfig.alpn`, when it chose one.
     pub alpn: Option<str>
     /// Certificates in the validated path, leaf to the one an anchor signed.
     pub chain_len: u8
     /// The leaf's notAfter, in Unix seconds.
     pub not_after: i64
+    pub auth: PeerAuth = .Certificate
 }
 
 /// 32 secret bytes: an (EC)DHE shared secret on its way into the key schedule. Linear, so it is
@@ -1285,7 +1329,7 @@ pub enum Opened {
     /// One record of application data was appended to `plain` (possibly none of it: an empty
     /// record is legal, §5.1).
     Data
-    /// A record was absorbed and nothing came out: a NewSessionTicket dropped, a KeyUpdate
+    /// A record was absorbed and nothing came out: a NewSessionTicket kept or dropped, a KeyUpdate
     /// applied, part of a message that spans records, `user_canceled` at warning level.
     Handled
     /// The peer's `close_notify`: nothing follows. Answer with `close_notify`.
