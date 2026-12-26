@@ -279,8 +279,35 @@ priv fn mont_mul_raw(mut t: [u64], a: [u64], b: [u64], n: [u64], k: u64, n0inv: 
 
 /// Constant-time SOS Montgomery square: `w[k..=2k] = a^2 / R mod n` (unreduced, `< 2n`) for
 /// `a < n`, using caller scratch `w` (`w.len >= 2 * k + 1`). Finish with `mont_reduce` on `w[k..]`.
-@overflow(wrap)
+///
+/// The limb counts of RSA-2048, 3072 and 4096 and of their primes run a copy compiled for that
+/// count, with the short rows unrolled. `k` is public.
 priv fn mont_sqr_raw(mut w: [u64], a: [u64], n: [u64], k: u64, n0inv: u64)
+    requires k >= 1 && a.len >= k && n.len >= k && w.len > 2 * k {
+    match k {
+        16 => mont_sqr_16(mut w, a, n, n0inv)
+        24 => mont_sqr_24(mut w, a, n, n0inv)
+        32 => mont_sqr_32(mut w, a, n, n0inv)
+        _ => mont_sqr_any(mut w, a, n, k, n0inv)
+    }
+}
+
+@inline(never)
+priv fn mont_sqr_16(mut w: [u64], a: [u64], n: [u64], n0inv: u64)
+    requires a.len >= 16 && n.len >= 16 && w.len > 32 { mont_sqr_any(mut w, a, n, 16, n0inv) }
+
+@inline(never)
+priv fn mont_sqr_24(mut w: [u64], a: [u64], n: [u64], n0inv: u64)
+    requires a.len >= 24 && n.len >= 24 && w.len > 48 { mont_sqr_any(mut w, a, n, 24, n0inv) }
+
+@inline(never)
+priv fn mont_sqr_32(mut w: [u64], a: [u64], n: [u64], n0inv: u64)
+    requires a.len >= 32 && n.len >= 32 && w.len > 64 { mont_sqr_any(mut w, a, n, 32, n0inv) }
+
+/// [[mont_sqr_raw]] for any `k`.
+@inline(always)
+@overflow(wrap)
+priv fn mont_sqr_any(mut w: [u64], a: [u64], n: [u64], k: u64, n0inv: u64)
     requires k >= 1 && a.len >= k && n.len >= k && w.len > 2 * k {
     w[0] = 0
     if k > 1 {

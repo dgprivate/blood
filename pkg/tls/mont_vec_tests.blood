@@ -1,0 +1,172 @@
+namespace tls
+
+/// The scalar way to the same power.
+priv fn mv_ref_exp(mut out: [u64; 66], base: [u64; 66], exp: [u64; 66], bits: u64, n: [u64; 66], k: u64, rr: [u64; 66], n0inv: u64) {
+    let b: [u64; 66] = [0; 66]
+    let one: [u64; 66] = [0; 66]
+    let acc: [u64; 66] = [0; 66]
+    let t: [u64; 66] = [0; 66]
+    let w: [u64; 133] = [0; 133]
+    rsa_ct_mul_scratch(mut b, base, rr, n, k, n0inv, mut t)
+    rsa_ct_exit_scratch(mut one, rr, n, k, n0inv, mut t)
+    rsa_ct_exp_window4(mut acc, one, b, exp, bits, n, k, n0inv, mut t, mut w)
+    rsa_ct_exit_scratch(mut out, acc, n, k, n0inv, mut t)
+}
+
+/// `x[0..k]` from a counter-fed SHA-256.
+priv fn mv_fill(mut x: [u64; 66], k: u64, seed: u64) {
+    for i in 0..66u64 { x[i] = 0 }
+    for i in 0..k {
+        let msg: [u8; 16] = [0; 16]
+        let h: [u8; 32] = [0; 32]
+        std.bytes.store_u64_be_slice(mut msg, 0, seed)
+        std.bytes.store_u64_be_slice(mut msg, 8, i)
+        hash_into(HashAlg.Sha256, msg, mut h)
+        x[i] = be64(h, 0)
+    }
+}
+
+test "a vector exponentiation agrees with the scalar one at every size" {
+    for k in [16u64, 24, 32] {
+        for round in 0..12u64 {
+            let n: [u64; 66] = [0; 66]
+            mv_fill(mut n, k, 100 * k + round)
+            n[0] = n[0] | 1
+            // The largest modulus, the smallest with its top bit set, and one short by 48 bits, among them.
+            match round {
+                0 => { for i in 0..k { n[i] = 0xffff_ffff_ffff_ffff } }
+                1 => { for i in 0..k { n[i] = 0 }; n[0] = 1; n[k - 1] = 1u64 << 63 }
+                2 => { n[k - 1] = 0x8001 }
+                3 => { for i in 1..k { n[i] = 0xffff_ffff_ffff_ffff }; n[0] = 1 }
+                _ => { n[k - 1] = n[k - 1] | (1u64 << 63) }
+            }
+            let n0inv = mont_n0inv(n[0])
+            let rr: [u64; 66] = [0; 66]
+            rsa_ct_rr(mut rr, n, k)
+            for which in 0..5u64 {
+                let base: [u64; 66] = [0; 66]
+                match which {
+                    0 => {}
+                    1 => { base[0] = 1 }
+                    2 => { for i in 0..k { base[i] = n[i] }; base[0] = base[0] - 1 }
+                    _ => { mv_fill(mut base, k - 1, 7000 + 10 * round + which) }
+                }
+                let exp: [u64; 66] = [0; 66]
+                mv_fill(mut exp, k + 1, 9000 + 10 * round + which)
+                if which == 4 { for i in 0..k + 1 { exp[i] = 0xffff_ffff_ffff_ffff } }
+                if round == 5 { for i in 0..k + 1 { exp[i] = 0 } }
+                let bits: u64 = 64 * (k + 1) - 5 * which - round
+                let got: [u64; 66] = [0; 66]
+                let want: [u64; 66] = [0; 66]
+                mv_exp(mut got, base, exp, bits, n, k, rr, n0inv)
+                mv_ref_exp(mut want, base, exp, bits, n, k, rr, n0inv)
+                assert mont_eq(got, want, 66)
+            }
+        }
+    }
+}
+
+/// `x / 2^e mod n` for an odd `n`, one halving at a time.
+@overflow(wrap)
+priv fn mv_ref_halve(mut x: [u64; 66], n: [u64; 66], k: u64, e: u64) {
+    let t: [u64; 66] = [0; 66]
+    for _ in 0..e {
+        let odd: u64 = x[0] & 1
+        let carry: u64 = 0
+        for i in 0..k {
+            let (s, c) = mont_adc2(x[i], n[i] & (0u64 - odd), carry)
+            t[i] = s
+            carry = c
+        }
+        for i in 0..k { x[i] = (t[i] >> 1) | (if i + 1 < k { t[i + 1] << 63 } else { carry << 63 }) }
+    }
+}
+
+/// `x mod n` for the number the digits `x[0..d]` stand for.
+priv fn mv_ref_value(mut out: [u64; 66], x: [u64; 88], d: u64, n: [u64; 66], k: u64) {
+    let wide: [u64; 66] = [0; 66]
+    mv_join(mut wide[0..k + 3], x, d)
+    rsa_ct_mod_bits(mut out, wide, 64 * (k + 3), n, k)
+}
+
+test "a vector product and square are right at the largest digits a product leaves" {
+    for k in [16u64, 24, 32] {
+        let d: u64 = mv_digits(k)
+        for round in 0..3u64 {
+            let n: [u64; 66] = [0; 66]
+            mv_fill(mut n, k, 500 + 10 * k + round)
+            n[0] = n[0] | 1
+            n[k - 1] = n[k - 1] | (1u64 << 63)
+            if round == 1 { for i in 0..k { n[i] = 0xffff_ffff_ffff_ffff } }
+            let n0inv = mont_n0inv(n[0])
+            let rr: [u64; 66] = [0; 66]
+            rsa_ct_rr(mut rr, n, k)
+            let m = mv_new_modulus()
+            let w = mv_new_work()
+            mv_modulus(mut m, n, k, d, n0inv)
+            // Every digit at the most `mv_carry` leaves, `2^28 + 2^9 - 1`, as far up as the value stays below
+            // `n` and so below `2 * m`: the columns about as full as they get.
+            let top: u64 = (64 * k - 1) / MV_BITS
+            let a: [u64; 88] = [0; 88]
+            let b: [u64; 88] = [0; 88]
+            for i in 0..top { a[i] = MV_MASK + 512; b[i] = MV_MASK + 512 - round * i }
+            let got_sq: [u64; 88] = [0; 88]
+            let got_mul: [u64; 88] = [0; 88]
+            mv_sqr(mut got_sq, a, m, mut w, d)
+            mv_mul(mut got_mul, a, b, m, mut w, d)
+            let va: [u64; 66] = [0; 66]
+            let vb: [u64; 66] = [0; 66]
+            mv_ref_value(mut va, a, d, n, k)
+            mv_ref_value(mut vb, b, d, n, k)
+            let want_sq: [u64; 66] = [0; 66]
+            let want_mul: [u64; 66] = [0; 66]
+            rsa_ct_mul_plain_mod(mut want_sq, va, va, n, k, rr, n0inv)
+            rsa_ct_mul_plain_mod(mut want_mul, va, vb, n, k, rr, n0inv)
+            mv_ref_halve(mut want_sq, n, k, MV_BITS * d)
+            mv_ref_halve(mut want_mul, n, k, MV_BITS * d)
+            let v: [u64; 66] = [0; 66]
+            mv_ref_value(mut v, got_sq, d, n, k)
+            assert mont_eq(v, want_sq, 66)
+            mv_ref_value(mut v, got_mul, d, n, k)
+            assert mont_eq(v, want_mul, 66)
+            // The digits that come out are short again.
+            for i in 0..d { assert got_sq[i] < MV_MASK + 512 && got_mul[i] < MV_MASK + 512 }
+        }
+    }
+}
+
+test "a vector power by a public exponent agrees with the scalar one at every size" {
+    for k in [16u64, 24, 32] {
+        for round in 0..6u64 {
+            let n: [u64; 66] = [0; 66]
+            mv_fill(mut n, k, 300 * k + round)
+            n[0] = n[0] | 1
+            match round {
+                0 => { for i in 0..k { n[i] = 0xffff_ffff_ffff_ffff } }
+                1 => { for i in 0..k { n[i] = 0 }; n[0] = 1; n[k - 1] = 1u64 << 63 }
+                2 => { n[k - 1] = 0x8001 }
+                _ => { n[k - 1] = n[k - 1] | (1u64 << 63) }
+            }
+            let n0inv = mont_n0inv(n[0])
+            let rr: [u64; 66] = [0; 66]
+            rsa_ct_rr(mut rr, n, k)
+            for which in 0..4u64 {
+                let base: [u64; 66] = [0; 66]
+                match which {
+                    0 => { base[0] = 1 }
+                    1 => { for i in 0..k { base[i] = n[i] }; base[0] = base[0] - 1 }
+                    _ => { mv_fill(mut base, k - 1, 5000 + 10 * round + which) }
+                }
+                for e in [1u64, 2, 3, 65537, 0x1_0000_0001, 0x1_ffff_ffff] {
+                    let exp: [u64; 66] = [0; 66]
+                    exp[0] = e
+                    let got: [u64; 66] = [0; 66]
+                    let want: [u64; 66] = [0; 66]
+                    mv_pow_public(mut got, base, e, n, k, rr, n0inv)
+                    mv_ref_exp(mut want, base, exp, 64, n, k, rr, n0inv)
+                    assert mont_eq(got, want, 66)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,341 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Constant-time Montgomery arithmetic in 28-bit digits, for moduli of 16, 24 and 32 limbs: the
+/// primes of RSA-2048, 3072 and 4096 keys, and the modulus of an RSA-2048 one.
+///
+/// A digit has a 64-bit word to itself, so a whole row of products is added up with no carry between
+/// words, four digits to a `simd<u64, 4>` and four products an instruction on AVX2 (Gueron and
+/// Krasnov, "Software Implementation of Modular Exponentiation, Using Advanced Vector Instructions
+/// Architectures", 2012, which OpenSSL's `rsaz-avx2` follows too). The products and squares
+/// themselves are in [[mont_vec_k]].
+///
+/// What differs from them is the reduction. Finding the four quotient digits of a row takes them a chain of
+/// multiplications the vector unit waits for. Here everything is computed modulo `m = n * u`, with
+/// `u = -1 / n mod 2^84`, so `m = -1 mod 2^84` and the quotient digits are the low digits
+/// of the sum itself; only the fourth takes one small product. Adding `q * m` then means adding
+/// `q * h` three digits up, for `h = (m + 1) / 2^84 <= n`. Residues are up to 84 bits longer for it,
+/// which the spare room in the top digits holds.
+///
+/// Bounds, for `R = 2^(28 * d)` and `d` digits: `n < 2^(64 * k)`, so `m < 2^(64 * k + 84) < R / 8`,
+/// and a product of values below `2 * m` comes out below `4 * m^2 / R + m < 2 * m`: nothing is ever
+/// subtracted on the way. A column adds at most `d` products of two digits and `d` of a quotient
+/// digit with one of `h`; digits stay below `2^28 + 2^9`, so for `d <= 80` that is below `2^63.4`.
+namespace tls
+
+/// Bits of a digit, and the mask of one.
+priv const MV_BITS: u64 = 28
+priv const MV_MASK: u64 = 0x0fff_ffff
+/// The low half of a word: two digits share one in the table of powers.
+priv const MV_LOW: u64 = 0xffff_ffff
+
+/// `h` of a modulus (see the top) in four copies, each one digit further up: `rows[r][j]` is digit
+/// `j - 3 - r`, so four rows of a reduction go in with one pass.
+@align(64)
+priv struct MvModulus { priv rows: [[u64; 96]; 4] }
+
+/// Scratch of one product: the columns it leaves, and its partial products in four copies, each
+/// starting one digit further up (see [[mont_vec_k]]). Aligned so that no vector of columns crosses a
+/// cache line.
+@align(64)
+priv struct MvWork { priv c: [u64; 176], priv s: [[u64; 176]; 4] }
+
+priv fn mv_new_modulus() -> MvModulus { MvModulus { rows: [[0; 96]; 4] } }
+priv fn mv_new_work() -> MvWork { MvWork { c: [0; 176], s: [[0; 176]; 4] } }
+
+priv fn mv_wipe_modulus(mut m: MvModulus) { for r in 0..4u64 { std.mem.volatile_zero_slice(mut m.rows[r]) } }
+priv fn mv_wipe_work(mut w: MvWork) {
+    std.mem.volatile_zero_slice(mut w.c)
+    for k in 0..4u64 { std.mem.volatile_zero_slice(mut w.s[k]) }
+}
+
+/// Digits for a modulus of `k` limbs, or 0 when there is no code for that size.
+@inline
+priv fn mv_digits(k: u64) -> u64 { match k { 16 => 40, 24 => 60, 32 => 80, _ => 0 } }
+
+/// `x[0..d]` = the `k` limbs of `a` in digits.
+@overflow(wrap)
+priv fn mv_split(mut x: [u64; 88], a: [u64], k: u64, d: u64) requires a.len >= k && k >= 1 && d <= 80 {
+    for i in 0..88u64 { x[i] = 0 }
+    for i in 0..d {
+        let at: u64 = i * MV_BITS
+        let w: u64 = at >> 6
+        let s: u64 = at & 63
+        if w < k {
+            let v: u64 = a[w] >> s
+            if s > 64 - MV_BITS && w + 1 < k { v = v | (a[w + 1] << (64 - s)) }
+            x[i] = v & MV_MASK
+        }
+    }
+}
+
+/// The limbs of the number `x[0..d]` stands for, its digits below `2^63`. What does not fit `out` is dropped.
+@overflow(wrap)
+priv fn mv_join(mut out: [u64], x: [u64; 88], d: u64) requires d <= 80 {
+    for i in 0..out.len { out[i] = 0 }
+    let carry: u64 = 0
+    for i in 0..d {
+        let v: u64 = x[i] + carry
+        carry = v >> MV_BITS
+        let at: u64 = i * MV_BITS
+        let w: u64 = at >> 6
+        let s: u64 = at & 63
+        let low: u64 = v & MV_MASK
+        if w < out.len { out[w] = out[w] | (low << s) }
+        if s > 64 - MV_BITS && w + 1 < out.len { out[w + 1] = out[w + 1] | (low >> (64 - s)) }
+    }
+}
+
+/// Sets `m` up for reduction modulo `n`: `h = (n * u + 1) / 2^84` (see the top), found
+/// 28 bits at a time by making `1 + n * u` divisible.
+@overflow(wrap)
+priv fn mv_modulus(mut m: MvModulus, n: [u64], k: u64, d: u64, n0inv: u64)
+    requires k >= 1 && k <= 32 && n.len >= k && d <= 80 {
+    let x: [u64; 34] = [0; 34]
+    let digits: [u64; 88] = [0; 88]
+    defer std.mem.volatile_zero_slice(mut x)
+    defer std.mem.volatile_zero_slice(mut digits)
+    x[0] = 1
+    for _: u64 in 0..3u64 {
+        let q: u64 = (x[0] * n0inv) & MV_MASK
+        let carry: u64 = 0
+        for i in 0..k {
+            let w: std.u64.Wide = mont_mac(x[i], n[i], q, carry)
+            x[i] = w.lo
+            carry = w.hi
+        }
+        x[k] = carry
+        for i in 0..k { x[i] = (x[i] >> MV_BITS) | (x[i + 1] << (64 - MV_BITS)) }
+        x[k] = 0
+    }
+    mv_split(mut digits, x, k, d)
+    for r in 0..4u64 {
+        for j in 0..96u64 { m.rows[r][j] = 0 }
+        for j in 0..d { m.rows[r][j + r + 3] = digits[j] }
+    }
+}
+
+/// A digit about to multiply a whole row. Opaque, so that it stays a number of its own: gathered into a
+/// vector with its neighbours, the compiler loses sight of its being short and multiplies three times.
+@inline(always)
+priv fn mv_factor(x: u64) -> u64 { x.black_box() & MV_LOW }
+
+/// The four quotient digits that clear four columns once `carry` is added there, and the carry
+/// out of them.
+@inline(always) @overflow(wrap)
+priv fn mv_quotient(c0: u64, c1: u64, c2: u64, c3: u64, carry: u64, h0: u64) -> (u64, u64, u64, u64, u64) {
+    let t0: u64 = c0 + carry
+    let q0: u64 = t0 & MV_MASK
+    let t1: u64 = c1 + (t0 >> MV_BITS)
+    let q1: u64 = t1 & MV_MASK
+    let t2: u64 = c2 + (t1 >> MV_BITS)
+    let q2: u64 = t2 & MV_MASK
+    let t3: u64 = c3 + (t2 >> MV_BITS) + q0 * h0
+    (mv_factor(q0), mv_factor(q1), mv_factor(q2), mv_factor(t3 & MV_MASK), t3 >> MV_BITS)
+}
+
+/// Brings the upper `d` columns, any 64-bit values, back to digits below `2^28 + 2^9`. The lower ones
+/// are spent.
+@inline(always) @overflow(wrap)
+priv fn mv_carry(mut out: [u64; 88], mut c: [u64; 176], d: u64) requires d <= 80 && d >= 4 {
+    c[d - 1] = 0
+    c[d - 2] = 0
+    for j in 0..d {
+        // Two passes at once: what is left of this column after its first carry, and what the one
+        // below carries out after its own.
+        let x: u64 = (c[d + j] & MV_MASK) + (c[d + j - 1] >> MV_BITS)
+        let y: u64 = (c[d + j - 1] & MV_MASK) + (c[d + j - 2] >> MV_BITS)
+        out[j] = (x & MV_MASK) + (y >> MV_BITS)
+    }
+}
+
+/// `out = a * b / R mod m` for the `d` that [[mv_digits]] gives.
+@inline
+priv fn mv_mul(mut out: [u64; 88], a: [u64; 88], b: [u64; 88], m: MvModulus, mut w: MvWork, d: u64) {
+    match d {
+        40 => mv_vmul_40(mut out, a, b, m, mut w)
+        60 => mv_vmul_60(mut out, a, b, m, mut w)
+        _ => mv_vmul_80(mut out, a, b, m, mut w)
+    }
+}
+
+/// `out = a^2 / R mod m` for the `d` that [[mv_digits]] gives.
+@inline
+priv fn mv_sqr(mut out: [u64; 88], a: [u64; 88], m: MvModulus, mut w: MvWork, d: u64) {
+    match d {
+        40 => mv_vsqr_40(mut out, a, m, mut w)
+        60 => mv_vsqr_60(mut out, a, m, mut w)
+        _ => mv_vsqr_80(mut out, a, m, mut w)
+    }
+}
+
+/// `x = 2^e` in digits.
+@overflow(wrap)
+priv fn mv_power_of_two(mut x: [u64; 88], e: u64) requires e < 80 * MV_BITS {
+    for i in 0..88u64 { x[i] = 0 }
+    x[e / MV_BITS] = 1u64 << (e % MV_BITS)
+}
+
+/// Bits of a window of the exponent, and the powers its table holds.
+priv const MV_WINDOW: u64 = 5
+priv const MV_POWERS: u64 = 32
+
+/// The powers of the base a window can ask for, two digits to a word: a lookup reads all of it.
+@align(64)
+priv struct MvTable { priv at: [[u64; 40]; 32] }
+
+/// Entry `j` of the table = `x`.
+@overflow(wrap)
+priv fn mv_table_put(mut tab: MvTable, j: u64, x: [u64; 88], d: u64) requires j < MV_POWERS && d <= 80 {
+    for i in 0..d / 2 { tab.at[j][i] = x[2 * i] | (x[2 * i + 1] << 32) }
+}
+
+/// `x` = entry `idx` of the table, reading every entry whichever that is.
+@overflow(wrap)
+priv fn mv_table_get(mut x: [u64; 88], tab: MvTable, idx: u64, d: u64) requires d <= 80 {
+    let packed: [u64; 40] = [0; 40]
+    defer std.mem.volatile_zero_slice(mut packed)
+    for g in 0..MV_POWERS / 4 {
+        let j: u64 = 4 * g
+        let m0: u64 = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(idx ^ j)).black_box()
+        let m1: u64 = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(idx ^ (j + 1))).black_box()
+        let m2: u64 = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(idx ^ (j + 2))).black_box()
+        let m3: u64 = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(idx ^ (j + 3))).black_box()
+        for i in 0..d / 2 {
+            packed[i] = packed[i] | (tab.at[j][i] & m0) | (tab.at[j + 1][i] & m1) | (tab.at[j + 2][i] & m2) | (tab.at[j + 3][i] & m3)
+        }
+    }
+    for i in 0..d / 2 {
+        x[2 * i] = packed[i] & MV_LOW
+        x[2 * i + 1] = packed[i] >> 32
+    }
+}
+
+/// `out = base^exp mod n` for `base < n`, over the low `exp_bits` bits of `exp`, in constant time for a
+/// public `k` and `exp_bits`. `rr = 2^(128 * k) mod n`, `n0inv = mont_n0inv(n[0])`, `k` a size
+/// [[mv_digits]] knows, and `n` above `2^85` as the last step asks.
+@overflow(wrap)
+priv fn mv_exp(mut out: [u64; 66], base: [u64; 66], exp: [u64; 66], exp_bits: u64, n: [u64; 66], k: u64, rr: [u64; 66], n0inv: u64)
+    requires (k == 16 || k == 24 || k == 32) && exp_bits > MV_WINDOW && exp_bits <= 64 * 66 {
+    let d: u64 = mv_digits(k)
+    let m = mv_new_modulus()
+    let w = mv_new_work()
+    let tab: MvTable = MvTable { at: [[0; 40]; 32] }
+    let acc: [u64; 88] = [0; 88]
+    let tmp: [u64; 88] = [0; 88]
+    let sel: [u64; 88] = [0; 88]
+    let b: [u64; 88] = [0; 88]
+    defer {
+        mv_wipe_modulus(mut m)
+        mv_wipe_work(mut w)
+        for j in 0..MV_POWERS { std.mem.volatile_zero_slice(mut tab.at[j]) }
+        std.mem.volatile_zero_slice(mut acc)
+        std.mem.volatile_zero_slice(mut tmp)
+        std.mem.volatile_zero_slice(mut sel)
+        std.mem.volatile_zero_slice(mut b)
+    }
+    mv_modulus(mut m, n, k, d, n0inv)
+    mv_rr(mut acc, rr, m, mut w, k, d)
+
+    // The table: 1, base, and up, each even power the square of its half.
+    mv_split(mut tmp, base, k, d)
+    mv_mul(mut b, tmp, acc, m, mut w, d)
+    mv_power_of_two(mut sel, 0)
+    mv_mul(mut tmp, acc, sel, m, mut w, d)
+    mv_table_put(mut tab, 0, tmp, d)
+    mv_table_put(mut tab, 1, b, d)
+    for j in 1..MV_POWERS / 2 {
+        // `j` is no secret, and nor is reading entry `j` here.
+        for i in 0..d / 2 {
+            tmp[2 * i] = tab.at[j][i] & MV_LOW
+            tmp[2 * i + 1] = tab.at[j][i] >> 32
+        }
+        mv_sqr(mut acc, tmp, m, mut w, d)
+        mv_table_put(mut tab, 2 * j, acc, d)
+        mv_mul(mut tmp, acc, b, m, mut w, d)
+        mv_table_put(mut tab, 2 * j + 1, tmp, d)
+    }
+
+    let rem: u64 = exp_bits % MV_WINDOW
+    let first: u64 = if rem != 0 { rem } else { MV_WINDOW }
+    let at: u64 = exp_bits - first
+    mv_table_get(mut acc, tab, rsa_ct_exp_window(exp, at, first), d)
+    while at > 0 {
+        at -= MV_WINDOW
+        mv_sqr(mut tmp, acc, m, mut w, d)
+        mv_sqr(mut acc, tmp, m, mut w, d)
+        mv_sqr(mut tmp, acc, m, mut w, d)
+        mv_sqr(mut acc, tmp, m, mut w, d)
+        mv_sqr(mut tmp, acc, m, mut w, d)
+        mv_table_get(mut sel, tab, rsa_ct_exp_window(exp, at, MV_WINDOW), d)
+        mv_mul(mut acc, tmp, sel, m, mut w, d)
+    }
+
+    mv_leave(mut out, acc, m, mut w, n, k, d, n0inv)
+}
+
+/// `acc = R^2 mod m` in digits, from `rr = 2^(128 * k) mod n`: `rr^2 / R * 2^e / R` with
+/// `e = 4 * (28 * d - 64 * k)`.
+@overflow(wrap)
+priv fn mv_rr(mut acc: [u64; 88], rr: [u64; 66], m: MvModulus, mut w: MvWork, k: u64, d: u64)
+    requires (k == 16 || k == 24 || k == 32) && d == mv_digits(k) {
+    let tmp: [u64; 88] = [0; 88]
+    let two: [u64; 88] = [0; 88]
+    defer std.mem.volatile_zero_slice(mut tmp)
+    mv_split(mut acc, rr, k, d)
+    mv_sqr(mut tmp, acc, m, mut w, d)
+    mv_power_of_two(mut two, 4 * (MV_BITS * d - 64 * k))
+    mv_mul(mut acc, tmp, two, m, mut w, d)
+}
+
+/// `out = acc / R mod n`, fully reduced, for an `acc` below `2 * m` in digits. Out of this form and
+/// into the scalar one, 2^(64 * k) times the result: k rounds of its reduction leave less than
+/// n + 2^85, and one subtraction the result.
+@overflow(wrap)
+priv fn mv_leave(mut out: [u64; 66], acc: [u64; 88], m: MvModulus, mut w: MvWork, n: [u64; 66], k: u64, d: u64, n0inv: u64)
+    requires (k == 16 || k == 24 || k == 32) && d == mv_digits(k) {
+    let tmp: [u64; 88] = [0; 88]
+    let two: [u64; 88] = [0; 88]
+    let y: [u64; 66] = [0; 66]
+    defer {
+        std.mem.volatile_zero_slice(mut tmp)
+        std.mem.volatile_zero_slice(mut y)
+    }
+    mv_power_of_two(mut two, 64 * k)
+    mv_mul(mut tmp, acc, two, m, mut w, d)
+    mv_join(mut y[0..k + 2], tmp, d)
+    for _: u64 in 0..k {
+        let q: u64 = y[0] * n0inv
+        let carry: u64 = mont_red_shift_row(mut y, n, q, k)
+        let (s0, c0) = mont_adc2(y[k], carry, 0)
+        let (s1, c1) = mont_adc2(y[k + 1], 0, c0)
+        y[k - 1] = s0
+        y[k] = s1
+        y[k + 1] = c1
+    }
+    mont_reduce(mut out, y, n, k)
+}
+
+/// `out = base^e mod n` for a public `e`, by squaring and multiplying as its bits say: the check of a
+/// signature. `base < n`.
+@overflow(wrap)
+priv fn mv_pow_public(mut out: [u64; 66], base: [u64; 66], e: u64, n: [u64; 66], k: u64, rr: [u64; 66], n0inv: u64)
+    requires (k == 16 || k == 24 || k == 32) && e > 0 {
+    let d: u64 = mv_digits(k)
+    let m = mv_new_modulus()
+    let w = mv_new_work()
+    let acc: [u64; 88] = [0; 88]
+    let tmp: [u64; 88] = [0; 88]
+    let b: [u64; 88] = [0; 88]
+    mv_modulus(mut m, n, k, d, n0inv)
+    mv_rr(mut acc, rr, m, mut w, k, d)
+    mv_split(mut tmp, base, k, d)
+    mv_mul(mut b, tmp, acc, m, mut w, d)
+    for i in 0..d { acc[i] = b[i] }
+    let top: u64 = 63 - e.leading_zeros()
+    for i in 0..top {
+        mv_sqr(mut tmp, acc, m, mut w, d)
+        if (e >> (top - 1 - i)) & 1 == 1 { mv_mul(mut acc, tmp, b, m, mut w, d) } else { for j in 0..d { acc[j] = tmp[j] } }
+    }
+    mv_leave(mut out, acc, m, mut w, n, k, d, n0inv)
+}

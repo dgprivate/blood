@@ -1272,8 +1272,10 @@ test "RSA-CRT fault check returns BadSignature without trapping on corrupt key c
     let s256: Vec<u8> = hex("5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
 
     // Flip bytes across e (LSB), p (LSB and limb 1), dp (LSB), q_inv (LSB), cached rrp (LSB),
-    // and cached n0p (LSB); every corruption must return BadSignature instead of trapping.
-    let offsets: [u64; 7] = [
+    // cached n0p (LSB) and cached rrn (LSB and top byte); every corruption must return BadSignature
+    // instead of trapping.
+    let rrn_at: u64 = 10 + 7 * k + 16 * k_crt + 16
+    let offsets: [u64; 9] = [
         2 + k + 7,
         10 + 3 * k - 1,
         10 + 3 * k - 9,
@@ -1281,8 +1283,10 @@ test "RSA-CRT fault check returns BadSignature without trapping on corrupt key c
         10 + 7 * k - 1,
         10 + 7 * k + 8 * k_crt - 1,
         10 + 7 * k + 16 * k_crt + 7,
+        rrn_at + 8 * ((k + 7) / 8) - 1,
+        rrn_at,
     ]
-    for i: u64 in 0..7 {
+    for i: u64 in 0..9 {
         let corrupt: Vec<u8> = std.slice.to_vec(base.view_of())
         corrupt[offsets[i]] = corrupt[offsets[i]] ^ 0x01
         let failed: bool = rsrp_sign_fails(corrupt.view_of(), d256.view_of(), s256.view_of())
@@ -1516,7 +1520,7 @@ test "RSA-CRT blinding gives one signature whatever the blinding seed" {
     rsa_pss_verify(n, e, HashAlg.Sha256, digest, m_b.view_of())?
 }
 
-test "rsa_ct_sample_blind_n, rsa_ct_blind_n_base, and rsa_ct_inv_crt_mod_n blind mod n and invert" {
+test "rsa_ct_sample_blind_n, rsa_ct_blind_n_base, and rsa_ct_inv_mod blind mod n and invert" {
     // Small RSA key: p = 61, q = 53, n = 3233, e = 65537 (== 17 mod 3120), d = 2753, q_inv = 38.
     let na: [u64; 66] = [0; 66]; na[0] = 3233
     let pa: [u64; 66] = [0; 66]; pa[0] = 61
@@ -1583,15 +1587,15 @@ test "rsa_ct_sample_blind_n, rsa_ct_blind_n_base, and rsa_ct_inv_crt_mod_n blind
     assert mb1[0] == (m[0] * re1[0]) % 3233
 
     let ri1: [u64; 66] = [0; 66]; let ri2: [u64; 66] = [0; 66]
-    rsa_ct_inv_crt_mod_n(prk1, rp1, rq1, pa, qa, qia, rrp, rrq, n0p, n0q, 1, 1, mut ri1)
-    rsa_ct_inv_crt_mod_n(prk2, rp2, rq2, pa, qa, qia, rrp, rrq, n0p, n0q, 1, 1, mut ri2)
+    rsa_ct_inv_mod(mut ri1, r1, na, 1, n0n)
+    rsa_ct_inv_mod(mut ri2, r2, na, 1, n0n)
     assert (r1[0] * ri1[0]) % 3233 == 1 && (r2[0] * ri2[0]) % 3233 == 1 && ri1[0] != ri2[0]
 
-    // Corrupted q_inv yields a non-inverse that r * r_inv == 1 mod n catches.
-    let bad_qi: [u64; 66] = [0; 66]; bad_qi[0] = 39
+    // A value that shares a factor with n yields a non-inverse that r * r_inv == 1 mod n catches.
+    let shared: [u64; 66] = [0; 66]; shared[0] = 61 * 7
     let bad_ri: [u64; 66] = [0; 66]
-    rsa_ct_inv_crt_mod_n(prk1, rp1, rq1, pa, qa, bad_qi, rrp, rrq, n0p, n0q, 1, 1, mut bad_ri)
-    assert (r1[0] * bad_ri[0]) % 3233 != 1
+    rsa_ct_inv_mod(mut bad_ri, shared, na, 1, n0n)
+    assert bad_ri[0] < 3233 && (shared[0] * bad_ri[0]) % 3233 != 1
 
     // Full blinded CRT sign + unblind matches direct unblinded m^d mod n.
     let cp: [u64; 66] = [0; 66]; cp[0] = mb1[0] % 61
@@ -1792,6 +1796,123 @@ test "RSA-CRT full mod-n blinding is seed-invariant for 3072-bit and 4096-bit ke
     let chk4 = std.bytes.Bytes.with_capacity(512)
     rsa_modpow(sig4a.view_of(), e4, n4, mut chk4)
     assert sig4a == sig4b && chk4.view_of() == em4
+}
+
+// p of 1032 bits and q of 1016, which no usual key generator makes. The key, its signature and the
+// inverse below were computed with Python's integers.
+priv const RSRP_UNEVEN_N: str = "d0076258e48a2b05a3ea4a1c6bcbcd474278dd649d0fc60ee4809f1d58729b7e8d27e1c448bad982cb4404c30550637e4735f250d872a217f35d326ff748a9a04e0fae698f6d6016218cddaa7f83d5c68184713f8026d47e25e52338683590f26576917057201ee39f8bc1339f94d6f91a81b7cbe523903d4126dfc866ba2ff5765cfa062ab85051b6d604b3affde2c9f2c5a221f4c45a2ace3c8c9868469b6794c4f82b5d43086bda0b823adc3c8fff6a697d85321e14560e399b8967e4e298968cf6d1abc909d254f50260da99c5ae5425dd026db46b8d0b6f9deff24ef08faa03b7d0ea07fd5a3760fd9602f892c5c366b2128944578a7c7a48f4362432b3"
+priv const RSRP_UNEVEN_D: str = "2851a610108b6ef732e3cfe55e472bcc29e7ff10e7180d8d09609c76359450eae034e09f08719e82a91ecfc5749c360c5d84e9281e2b699b36c1d36abc04cb4b9495997a402034c5554f560f1b93d3b51b992dd1dee6a7bca35f9bc9ecf8a4d536311ad3292fc28cdf7958c2c6a5345d277408c96de9cca4f2a1b431c52744c646b982125c45a2722c11a49ae54627ffe6cb154a08c802536d41aed3905f8074a2f8ffaa99a1c0155de370f2043e43d3dfa4800ed12cd6b2db662a0afcc0ec8743869ddd2cefa87c8ca0427f753de32c0df548395b907f688ca053801397342406a24d1bca40f2876ed2a96d9d3856b8468330cb11bc73abf2bcb68484c72131"
+priv const RSRP_UNEVEN_P: str = "d8e3d04d71afa2d5fdc35409699df3cb4472947bbe7873cedcd9f329f6641add6fe3d4f1882cbff7b8ccf89383ac1ffd498a7c82c2cacb2c392f8b905d150c1e616e533d27d0efc516ed2655ac817b7e61228ca5140108d13a5908ca644798a553f92fad7be5051849de1a0daebbf64d30e316c29167ed1e3f44f0d8f10799418d"
+priv const RSRP_UNEVEN_Q: str = "f58a859998fd894f36abe92bc6824c3f1d320e3b417248c34a11a0b3c625ccbbd409f36af3d06ccb318289c6c78f90470710b376ee23406b89b24f4ba21f59756b3c8cbc661e5052ca4c74055471e8ae7ceb0cc7f8e527afd83640d502a4d07e98df5c7d5151cf0fd538b1f9f093d936fc8d10c78af3a1e99b63d07cde953f"
+priv const RSRP_UNEVEN_DP: str = "96c5572a5edb4f811e94c8387ad9387e9728679bd5fe79d2d5a814e798c661fe892782021d3dae7d10543c809f49ea3af3027827962dcf2b00ddd2511ac3e4d6c1b825d91f72991b1322ec4126582476e823524df727f8ef2976772beaa5f2b10b3cf02dd33093681d016e6f1086cd633f96bd5da822ecacd8229ea2d07b0dc889"
+priv const RSRP_UNEVEN_DQ: str = "ea071d4f48825e5d21beb87f00b52ff6f7dcbdb3bcad30acf1ebdb3f7d9c89867c92ff6ef0f3b6bdf47276deff55d62ddc8e0e7f4c7a4cec3251c14255438c005e3557ee3966ab283da8a0ec73901e3630d9d754c1e5a7edf225c3a542dfd3d8d5dc0e4b633696248115888cb0c03a482e6e458feae04b725ca8c60e3e1801"
+priv const RSRP_UNEVEN_QI: str = "976c9346c51b1b64bdcfb90f648f871ea6918aeca6aede7ba05292d7f845d54758d3cef3823c92223a4eabfab67329d099ce672e1fab669d25a38eab156f920254af23c0e70056d5086a9dd44dd4e426f6ff05e6a3dca26a8fdb9a0cc58b9c853fa639f08242ec3545e8fe208a493961cdca34b0761efa81f0708b9f76a94af54a"
+priv const RSRP_UNEVEN_SIG: str = "895554c7733a2ab94160367e578538c5fd8e84bb0b40a3ea8450e35c67b5379bb3f3d453409d572b18e46180e53ba678f8b73aac8ce0699e376912c802f8e7ef0b545e1af5d6fed6d90c0c376f39cc1f7ea7284c7de67dff9143e7a06e061f6497778d53251849112338d9ffc6ca34f9c1e4fbc559fd522189b1d4be946044a0d2efa92812614c6a311f540b399ff1ba050cd4534f98d2094baafd3e8c0083b810b0609b5b2078bf75d2e151e65706809765c077328a624cc536df2a30e0d73556b053ebff50877765e40a4d06668c4b3724b8943a16721cc641b7bbb5f4a97d680e74de1b64a4d6323ae3abb5db4629d1418f5d2bd96a70ac85d9a71a3b23bd"
+priv const RSRP_UNEVEN_INV: str = "601383908368dfdffc06502bc433ea74aa5bb0c411d17862145543301ff18b6ad46ee828bd2a1b2de76c931ccf11369ef7bd530b8ae5dd0885784925f5b972ea5d87ddc81ccdcedafed09a23a42402f30c38a82424d7cc82a743f567a12e1115f3ebf1f91aa6b118f3eed5db6c39dc8e50647fef586b39e67492b6c487ade1cd111a8b8eb72c3507d02091bc625910b4c69639a8570d3a7b7f76b5fa0b38a86ab613d130860c55636d3490269059752267f3c397ef019c0e023edb696aede97b1f4a856b014406106d949cda9af9592a23769123239988bf1375a03426c0b610df46521f444cef98e777494ae4c6d5a2ea27064af92dd6800626f1288fbd742e"
+
+priv fn rsrp_uneven() -> ServerKey fails { ServerConfigError } {
+    ServerKey.rsa(hex(RSRP_UNEVEN_N).view_of(), [1, 0, 1], hex(RSRP_UNEVEN_D).view_of(), hex(RSRP_UNEVEN_P).view_of(),
+        hex(RSRP_UNEVEN_Q).view_of(), hex(RSRP_UNEVEN_DP).view_of(), hex(RSRP_UNEVEN_DQ).view_of(), hex(RSRP_UNEVEN_QI).view_of())?
+}
+
+priv fn rsrp_width(key: ServerKey) -> u64 {
+    let pa: [u64; 66] = [0; 66]; mont_load_be(mut pa, rsa_secret_slot(key.secret.view_of(), 1))
+    let qa: [u64; 66] = [0; 66]; mont_load_be(mut qa, rsa_secret_slot(key.secret.view_of(), 2))
+    rsa_crt_width(pa, qa, rsa_crt_limbs(256))
+}
+
+test "RSA-CRT works in one more limb when a prime is longer than half the modulus" {
+    let even: ServerKey = ServerKey.from_pem(RSRP_RSA2048_KEY)?
+    defer even.wipe()
+    assert rsrp_width(even) == 16
+    let key: ServerKey = rsrp_uneven()?
+    defer key.wipe()
+    assert rsrp_width(key) == 17
+    let msg: [u8; 256] = [0; 256]
+    for i: u64 in 1..256 { msg[i] = ((i * 13 + 5) & 0xff).to_u8() }
+    for seed in [0x11u8, 0x22, 0x33] {
+        assert rsa_crt_sign(key.secret.view_of(), msg, [seed; 32])? == hex(RSRP_UNEVEN_SIG)
+    }
+}
+
+test "rsa_ct_inv_mod inverts modulo a public modulus" {
+    let n: [u64; 66] = [0; 66]; mont_load_be(mut n, hex(RSRP_UNEVEN_N).view_of())
+    let n0: u64 = mont_n0inv(n[0])
+    let bytes: [u8; 256] = [0; 256]
+    for i: u64 in 1..256 { bytes[i] = ((i * 29 + 17) & 0xff).to_u8() }
+    let a: [u64; 66] = [0; 66]; mont_load_be(mut a, bytes)
+    let want: [u64; 66] = [0; 66]; mont_load_be(mut want, hex(RSRP_UNEVEN_INV).view_of())
+    let got: [u64; 66] = [7; 66]
+    rsa_ct_inv_mod(mut got, a, n, 32, n0)
+    assert mont_eq(got, want, 66)
+    // And back: the inverse of the inverse.
+    rsa_ct_inv_mod(mut got, want, n, 32, n0)
+    assert mont_eq(got, a, 66)
+    // 1 and n - 1 are their own inverses, 0 has none and gives 0.
+    let one: [u64; 66] = [0; 66]; one[0] = 1
+    rsa_ct_inv_mod(mut got, one, n, 32, n0)
+    assert mont_eq(got, one, 66)
+    let last: [u64; 66] = [0; 66]
+    for i in 0..32 { last[i] = n[i] }
+    last[0] = last[0] - 1
+    rsa_ct_inv_mod(mut got, last, n, 32, n0)
+    assert mont_eq(got, last, 66)
+    let zero: [u64; 66] = [0; 66]
+    rsa_ct_inv_mod(mut got, zero, n, 32, n0)
+    assert mont_eq(got, zero, 66)
+}
+
+test "rsa_ct_inv_mod times its input is one at every width" {
+    let max: u64 = 0xffffffffffffffff
+    let x: u64 = 0x9e37_79b9_7f4a_7c15
+    for k in [1u64, 2, 3, 16, 17, 32, 33, 48, 64, 65] {
+        for shape in 0u64..12u64 {
+            let n: [u64; 66] = [0; 66]
+            let a: [u64; 66] = [0; 66]
+            for i in 0..k {
+                x = (x ^ (x >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                n[i] = if shape == 0 { max } else { x }
+                x = (x ^ (x >> 31)).wrapping_mul(0x94d0_49bb_1331_11eb)
+                a[i] = x
+            }
+            n[0] = n[0] | 1
+            // Sizes from full to one bit over the limb below, and small, even and power of two `a`.
+            if shape == 1 { n[k - 1] = 1 } else if shape < 8 { n[k - 1] = n[k - 1] | 0x8000_0000_0000_0000 }
+            a[k - 1] = if n[k - 1] > 1 { a[k - 1] % n[k - 1] } else { 0 }
+            if shape == 3 || k == 1 { for i in 0..k { a[i] = 0 }; a[0] = 2 }
+            if shape == 4 && k > 1 { for i in 0..k { a[i] = 0 }; a[k - 2] = 1u64 << 63 }
+            if shape == 5 { a[0] = a[0] & 0xffff_ffff_0000_0000 }
+            if k == 1 && n[0] < 3 { continue }
+            let n0: u64 = mont_n0inv(n[0])
+            let rr: [u64; 66] = [0; 66]; rsa_ct_rr(mut rr, n, k)
+            let inv: [u64; 66] = [0; 66]
+            rsa_ct_inv_mod(mut inv, a, n, k, n0)
+            assert mont_less(inv, n, k)
+            let prod: [u64; 66] = [0; 66]
+            rsa_ct_mul_plain_mod(mut prod, a, inv, n, k, rr, n0)
+            // The product is gcd(a, n) up to a factor: one, unless a random pair shares a divisor.
+            let common: u64 = rsrp_small_common(a, n, k)
+            if common == 1 { assert rsa_ct_is_one(prod) } else { assert !rsa_ct_is_one(prod) }
+        }
+    }
+}
+
+/// The product of the primes below 2000 that divide both `a` and `n`, 1 when there are none.
+priv fn rsrp_small_common(a: [u64; 66], n: [u64; 66], k: u64) -> u64 {
+    let found: u64 = 1
+    for p: u64 in 3..2000 {
+        if rsrp_mod_small(a, k, p) == 0 && rsrp_mod_small(n, k, p) == 0 { found = p }
+    }
+    found
+}
+
+priv fn rsrp_mod_small(a: [u64; 66], k: u64, p: u64) -> u64 {
+    let rem: u64 = 0
+    for i in 0..2 * k {
+        let j: u64 = 2 * k - 1 - i
+        rem = ((rem << 32) | ((a[j >> 1] >> (32 * (j & 1))) & 0xffff_ffff)) % p
+    }
+    rem
 }
 
 test "ServerKey.rsa_pss_sign method delegates to rsa_pss_sign without self-recursion" {

@@ -229,6 +229,41 @@ priv fn run_mont_sqr_raw_small_k() -> bool {
     true
 }
 
+/// Both sides of every width with a compiled copy (16, 24, 32), on the extremes of `a` and `n`.
+@overflow(wrap)
+priv fn mont_sqr_wide_ok(k: u64, shape: u64) -> bool {
+    let max: u64 = 0xffffffffffffffff
+    let n: [u64; 33] = [0; 33]
+    let a: [u64; 33] = [0; 33]
+    let t: [u64; 34] = [0; 34]
+    let w: [u64; 67] = [max; 67]
+    let rm: [u64; 33] = [0; 33]
+    let rs: [u64; 33] = [0; 33]
+    let x: u64 = 0x9e37_79b9_7f4a_7c15 + shape
+    for i in 0..k {
+        x = (x ^ (x >> 29)) * 0xbf58_476d_1ce4_e5b9
+        n[i] = if shape == 0 { max } else if shape == 1 { 0 } else { x }
+        x = (x ^ (x >> 31)) * 0x94d0_49bb_1331_11eb
+        a[i] = if shape == 0 { max } else if shape == 1 { 0 } else { x }
+    }
+    n[0] = n[0] | 1
+    n[k - 1] = n[k - 1] | 0x8000_0000_0000_0000
+    // Below n: n - 1 for the shapes that are all ones or nearly zero, else a smaller top limb.
+    if shape < 2 { for i in 0..k { a[i] = n[i] }; a[0] = a[0] - 1 } else { a[k - 1] = a[k - 1] >> 1 }
+    let inv: u64 = mont_n0inv(n[0])
+    mont_mul_raw(mut t, a, a, n, k, inv)
+    mont_reduce(mut rm, t, n, k)
+    mont_sqr_raw(mut w, a, n, k, inv)
+    mont_reduce(mut rs, w[k..2 * k + 1], n, k)
+    mont_eq(rs, rm, k) && mont_less(rs, n, k)
+}
+
+test "mont_sqr_raw matches mont_mul_raw(a, a) at and around the compiled widths" {
+    for k in [15u64, 16, 17, 23, 24, 25, 31, 32, 33] {
+        for shape in 0u64..40u64 { assert mont_sqr_wide_ok(k, shape) }
+    }
+}
+
 test "mont_sqr_raw matches mont_mul_raw(a, a) for k = 1 and k < 24" {
     assert run_mont_sqr_raw_small_k()
 }
