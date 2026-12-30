@@ -905,6 +905,14 @@ pub fn std.simd.u64x2.sat_sub(a: simd<u64, 2>, b: simd<u64, 2>) -> simd<u64, 2> 
 }
 @inline @overflow(wrap) pub fn std.simd.u64x2.wrapping_add(a: simd<u64, 2>, b: simd<u64, 2>) -> simd<u64, 2> { a + b }
 @inline @overflow(wrap) pub fn std.simd.u64x2.wrapping_sub(a: simd<u64, 2>, b: simd<u64, 2>) -> simd<u64, 2> { a - b }
+/// The exact 64-bit product of each lane's low 32 bits; the high halves are ignored. One
+/// `pmuludq` / `vpmuludq` on x86-64 (SSE2, AVX2, AVX-512), where a full 64-bit lane
+/// product takes three multiplies and two shifts: the step of multi-precision arithmetic in
+/// 32-bit or smaller digits.
+@inline(always) @overflow(wrap) pub fn std.simd.u64x2.mul_lo32(a: simd<u64, 2>, b: simd<u64, 2>) -> simd<u64, 2> {
+    let m: simd<u64, 2> = std.simd.u64x2.splat(0xffff_ffffu64)
+    (a & m) * (b & m)
+}
 
 pub fn std.simd.u64x4.splat(x: u64) -> simd<u64, 4> = @intrinsic("simd_splat");
 pub fn std.simd.u64x4.from_array(a: [u64; 4]) -> simd<u64, 4> = @intrinsic("simd_from_array");
@@ -951,6 +959,11 @@ pub fn std.simd.u64x4.sat_sub(a: simd<u64, 4>, b: simd<u64, 4>) -> simd<u64, 4> 
 }
 @inline @overflow(wrap) pub fn std.simd.u64x4.wrapping_add(a: simd<u64, 4>, b: simd<u64, 4>) -> simd<u64, 4> { a + b }
 @inline @overflow(wrap) pub fn std.simd.u64x4.wrapping_sub(a: simd<u64, 4>, b: simd<u64, 4>) -> simd<u64, 4> { a - b }
+/// The exact 64-bit product of each lane's low 32 bits, as `std.simd.u64x2.mul_lo32`.
+@inline(always) @overflow(wrap) pub fn std.simd.u64x4.mul_lo32(a: simd<u64, 4>, b: simd<u64, 4>) -> simd<u64, 4> {
+    let m: simd<u64, 4> = std.simd.u64x4.splat(0xffff_ffffu64)
+    (a & m) * (b & m)
+}
 
 pub fn std.simd.u64x8.splat(x: u64) -> simd<u64, 8> = @intrinsic("simd_splat");
 pub fn std.simd.u64x8.from_array(a: [u64; 8]) -> simd<u64, 8> = @intrinsic("simd_from_array");
@@ -997,6 +1010,11 @@ pub fn std.simd.u64x8.sat_sub(a: simd<u64, 8>, b: simd<u64, 8>) -> simd<u64, 8> 
 }
 @inline @overflow(wrap) pub fn std.simd.u64x8.wrapping_add(a: simd<u64, 8>, b: simd<u64, 8>) -> simd<u64, 8> { a + b }
 @inline @overflow(wrap) pub fn std.simd.u64x8.wrapping_sub(a: simd<u64, 8>, b: simd<u64, 8>) -> simd<u64, 8> { a - b }
+/// The exact 64-bit product of each lane's low 32 bits, as `std.simd.u64x2.mul_lo32`.
+@inline(always) @overflow(wrap) pub fn std.simd.u64x8.mul_lo32(a: simd<u64, 8>, b: simd<u64, 8>) -> simd<u64, 8> {
+    let m: simd<u64, 8> = std.simd.u64x8.splat(0xffff_ffffu64)
+    (a & m) * (b & m)
+}
 
 /// Metal's `float4`, `float2`, `half4` and `half2`, the vectors a GPU instance holds.
 pub fn std.simd.f32x4.from_array(a: [f32; 4]) -> simd<f32, 4> = @intrinsic("simd_from_array");

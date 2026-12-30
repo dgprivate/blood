@@ -2791,6 +2791,17 @@ test "u32x16 and u64x2/4/8 companions match scalar semantics and VM const eval" 
 
 }
 
+test "u64x2/4/8 mul_lo32 multiplies the low 32 bits of each lane exactly" {
+    // The high halves take no part; the largest product, (2^32 - 1)^2, still fits.
+    let a: [u64; 8] = [0xffff_ffff, 0x1_0000_0003, 0xdead_beef_0000_0000, 0x0fff_ffff, 0, 1, std.u64.MAX, 0x8000_0000_8000_0000]
+    let b: [u64; 8] = [0xffff_ffff, 0xffff_0000_0000_0005, 7, 0x0fff_ffff, std.u64.MAX, 0xffff_ffff, 2, 2]
+    let want: [u64; 8] = [0xffff_fffe_0000_0001, 15, 0, 0x00ff_ffff_e000_0001, 0, 0xffff_ffff, 0x1_ffff_fffe, 0x1_0000_0000]
+    for i in 0..8 { assert (a[i] & 0xffff_ffff) * (b[i] & 0xffff_ffff) == want[i] }
+    assert std.simd.u64x2.mul_lo32(std.simd.u64x2.load_slice(a, 0), std.simd.u64x2.load_slice(b, 0)).to_array().eq(want[0..2])
+    assert std.simd.u64x4.mul_lo32(std.simd.u64x4.load_slice(a, 4), std.simd.u64x4.load_slice(b, 4)).to_array().eq(want[4..8])
+    assert std.simd.u64x8.mul_lo32(std.simd.u64x8.load_slice(a, 0), std.simd.u64x8.load_slice(b, 0)).to_array().eq(want)
+}
+
 test "u32x16 and u64x8 AVX-512 v4 kernels match baseline" {
     let w32: [u32; 16] = [
         0x0102_0304, 0x1112_1314, 0x2122_2324, 0x3132_3334, 0x4142_4344, 0x5152_5354, 0x6162_6364, 0x7172_7374,
